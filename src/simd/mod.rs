@@ -566,3 +566,18 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(
+    not(any(httparse_disable_simd, miri)),
+    feature = "std",
+    any(target_arch = "x86", target_arch = "x86_64")
+))]
+mod avx512;
+#[cfg(all(test, not(any(httparse_disable_simd, miri))))]
+mod avx512_tests;
+#[cfg(all(
+    not(any(httparse_disable_simd, miri)),
+    feature = "std",
+    any(target_arch = "x86", target_arch = "x86_64")
+))]
+mod wide;

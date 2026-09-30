@@ -147,6 +147,10 @@ unsafe fn match_uri_outlier(src: &[u8]) -> usize {
 #[inline(never)]
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn match_header_value_long(src: &[u8]) -> usize {
+    #[cfg(feature = "std")]
+    if let Some(n) = super::wide::match_header_value(src) {
+        return n;
+    }
     let len = src.len();
     let ptr = src.as_ptr();
     let outlier = 'outlier: {
@@ -427,6 +431,10 @@ unsafe fn match_header_value_short(src: &[u8]) -> usize {
 #[inline(never)]
 #[target_feature(enable = "avx2")]
 unsafe fn match_header_value_long_64(src: &[u8]) -> usize {
+    #[cfg(feature = "std")]
+    if let Some(n) = super::wide::match_header_value(src) {
+        return n;
+    }
     let len = src.len();
     let ptr = src.as_ptr();
     let bias = _mm256_set1_epi8(0x60);
@@ -503,6 +511,10 @@ pub(crate) unsafe fn parse_headers_block<'h>(
 #[inline(never)]
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn match_header_name_long(src: &[u8]) -> usize {
+    #[cfg(feature = "std")]
+    if let Some(n) = super::wide::match_header_name(src) {
+        return n;
+    }
     let len = src.len();
     if len >= 32 {
         let ptr = src.as_ptr();
@@ -590,6 +602,10 @@ pub(crate) unsafe fn match_header_name_long(src: &[u8]) -> usize {
 #[inline(never)]
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn match_uri_long(src: &[u8]) -> usize {
+    #[cfg(feature = "std")]
+    if let Some(n) = super::wide::match_uri(src) {
+        return n;
+    }
     let len = src.len();
     let ptr = src.as_ptr();
     let outlier = 'outlier: {
@@ -698,6 +714,10 @@ pub(crate) unsafe fn match_uri_ascii_long(
     base_pos: usize,
     query: &mut Option<usize>,
 ) -> usize {
+    #[cfg(feature = "std")]
+    if let Some(n) = super::wide::match_uri_ascii(src, base_pos, query) {
+        return n;
+    }
     let len = src.len();
     if len >= 32 {
         let ptr = src.as_ptr();
