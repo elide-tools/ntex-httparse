@@ -3,7 +3,7 @@ use core::result;
 
 use super::avx2;
 use super::sse2;
-use crate::headers::{Header, HeaderMatcher, ParsedHeaders, parse_headers_with_matcher};
+use crate::headers::{Header, ParsedHeaders};
 use crate::iter::Bytes;
 use crate::{Error, State};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -119,27 +119,6 @@ unsafe fn match_header_value_runtime_long(src: &[u8]) -> usize {
     }
 }
 
-struct RuntimeHeaderMatcher;
-
-// SAFETY: `match_header_name_slice` and `match_header_value_x86_prefix` (with
-// `match_header_value_runtime_long`) never return more than `src.len()`.
-unsafe impl HeaderMatcher for RuntimeHeaderMatcher {
-    #[inline(always)]
-    unsafe fn new() -> Self {
-        Self
-    }
-
-    #[inline(always)]
-    unsafe fn match_name(&self, src: &[u8]) -> usize {
-        super::swar::match_header_name_slice(src)
-    }
-
-    #[inline(always)]
-    unsafe fn match_value(&self, src: &[u8]) -> usize {
-        super::swar::match_header_value_x86_prefix(src, match_header_value_runtime_long)
-    }
-}
-
 #[inline]
 pub(crate) fn parse_headers_block<'h>(
     src: &[u8],
@@ -147,9 +126,32 @@ pub(crate) fn parse_headers_block<'h>(
     hdr: &mut Header,
     st: &mut State,
 ) -> result::Result<ParsedHeaders<'h>, Error> {
-    // SAFETY: SIMD instructions are only entered inside `match_header_value_runtime_long`
-    // after `get_runtime_feature()` checks CPU support.
-    unsafe { parse_headers_with_matcher::<RuntimeHeaderMatcher>(src, out, hdr, st) }
+    // Keep very short blocks in SWAR (< 18 bytes) and SSE2 (18..34 bytes) to
+    // avoid wider SIMD setup when a 16- or 32-byte value scan is rarely reached.
+    if src.len() < 18 {
+        return super::swar::parse_headers_block(src, out, hdr, st);
+    }
+    // SAFETY: calls are guarded by compile-time or runtime feature checks.
+    unsafe {
+        #[cfg(target_feature = "sse2")]
+        {
+            if src.len() < 34 {
+                return sse2::parse_headers_block(src, out, hdr, st);
+            }
+            match get_runtime_feature() {
+                AVX2 => avx2::parse_headers_block(src, out, hdr, st),
+                _ => sse2::parse_headers_block(src, out, hdr, st),
+            }
+        }
+        #[cfg(not(target_feature = "sse2"))]
+        {
+            match get_runtime_feature() {
+                AVX2 if src.len() >= 34 => avx2::parse_headers_block(src, out, hdr, st),
+                AVX2 | SSSE3 | SSE2 => sse2::parse_headers_block(src, out, hdr, st),
+                _ => super::swar::parse_headers_block(src, out, hdr, st),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -200,6 +202,89 @@ mod tests {
                     assert_eq!(long, want, "long len={len} pos={pos} byte={b:#04x}");
                 }
             }
+        }
+    }
+
+    /// STATEMENT: `runtime::parse_headers_block` matches
+    /// `swar::parse_headers_block` across every length threshold (`< 18` SWAR,
+    /// `18..34` SSE2, and `>= 34` AVX2/SSE2), `HeadersStatus::Full`, and
+    /// chunked `HeadersStatus::Partial` resumes crossing dispatch thresholds.
+    ///
+    /// HOW:
+    /// - Parse single-header blocks with total lengths spanning `0..=80` plus
+    ///   `>= 512` through both `runtime::parse_headers_block` and
+    ///   `swar::parse_headers_block` and assert identical results.
+    /// - Stream a multi-header block across chunk sizes `1`, `7`, `17`, `18`,
+    ///   `33`, `34`, and `64` and assert exact parity with SWAR.
+    #[test]
+    fn runtime_parse_headers_block_matches_swar_across_thresholds() {
+        for val_len in (0..=80).chain([512, 560]) {
+            let mut raw = Vec::with_capacity(val_len + 8);
+            raw.extend_from_slice(b"a: ");
+            raw.extend(core::iter::repeat_n(b'v', val_len));
+            raw.extend_from_slice(b"\r\n\r\n");
+
+            let mut out_rt = [MaybeUninit::uninit(); 4];
+            let mut hdr_rt = Header::default();
+            let mut st_rt = State::default();
+            let p_rt = parse_headers_block(&raw, &mut out_rt, &mut hdr_rt, &mut st_rt).unwrap();
+
+            let mut out_sw = [MaybeUninit::uninit(); 4];
+            let mut hdr_sw = Header::default();
+            let mut st_sw = State::default();
+            let p_sw =
+                super::super::swar::parse_headers_block(&raw, &mut out_sw, &mut hdr_sw, &mut st_sw)
+                    .unwrap();
+
+            assert_eq!(p_rt.status, p_sw.status, "val_len={val_len}");
+            assert_eq!(p_rt.consumed, p_sw.consumed, "val_len={val_len}");
+            assert_eq!(p_rt.headers, p_sw.headers, "val_len={val_len}");
+        }
+
+        let block = concat!(
+            "Host: example.com\r\n",
+            "X-Long-Header-Name-Beyond-16: value\twith\ttabs \r\n",
+            "X-Short: ok\n",
+            "X-Wide: 0123456789abcdef0123456789abcdef0123456789abcdef\r\n",
+            "\r\n",
+        )
+        .as_bytes();
+
+        for step in [1usize, 7, 17, 18, 33, 34, 64] {
+            let mut hdr_rt = Header::default();
+            let mut st_rt = State::default();
+            let mut hdr_sw = Header::default();
+            let mut st_sw = State::default();
+            let mut rt_off = 0;
+            let mut sw_off = 0;
+            let mut end = step.min(block.len());
+            loop {
+                let mut out_rt = [MaybeUninit::uninit(); 2];
+                let mut out_sw = [MaybeUninit::uninit(); 2];
+                let p_rt =
+                    parse_headers_block(&block[rt_off..end], &mut out_rt, &mut hdr_rt, &mut st_rt)
+                        .unwrap();
+                let p_sw = super::super::swar::parse_headers_block(
+                    &block[sw_off..end],
+                    &mut out_sw,
+                    &mut hdr_sw,
+                    &mut st_sw,
+                )
+                .unwrap();
+                assert_eq!(p_rt.status, p_sw.status, "step={step} end={end}");
+                assert_eq!(p_rt.consumed, p_sw.consumed, "step={step} end={end}");
+                assert_eq!(p_rt.headers, p_sw.headers, "step={step} end={end}");
+                rt_off += p_rt.consumed;
+                sw_off += p_sw.consumed;
+                if p_rt.status == crate::HeadersStatus::Complete {
+                    break;
+                }
+                if p_rt.status == crate::HeadersStatus::Partial {
+                    assert!(end < block.len(), "unexpected Partial at EOF");
+                    end = (end + step).min(block.len());
+                }
+            }
+            assert_eq!(rt_off, block.len());
         }
     }
 }

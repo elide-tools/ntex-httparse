@@ -13,6 +13,7 @@ use crate::{Error, State};
 /// Out-of-line 16-byte SSE2 header-value scanner for values past the inline
 /// SWAR prefix. Keeps `pos += 16` independent of `tzcnt` on the loop edge and
 /// covers any `< 16` byte tail with a single overlapping 16-byte load.
+#[allow(dead_code)]
 #[inline(never)]
 #[target_feature(enable = "sse2")]
 pub(crate) unsafe fn match_header_value_long(src: &[u8]) -> usize {
@@ -60,14 +61,81 @@ pub(crate) unsafe fn match_header_value_long(src: &[u8]) -> usize {
 }
 
 #[allow(dead_code)]
-pub(crate) struct Sse2HeaderMatcher;
+pub(crate) struct Sse2HeaderMatcher {
+    low_m1: __m128i,
+    tab: __m128i,
+    del: __m128i,
+}
 
-// SAFETY: `match_header_name_slice` and `match_header_value_x86_prefix` (with
-// `match_header_value_long`) never return more than `src.len()`.
+impl Sse2HeaderMatcher {
+    #[inline(always)]
+    unsafe fn invalid_mask_16(&self, ptr: *const u8) -> u32 {
+        let dat = _mm_loadu_si128(ptr as *const _);
+        let lt_low = _mm_cmpeq_epi8(_mm_min_epu8(dat, self.low_m1), dat);
+        let is_tab = _mm_cmpeq_epi8(dat, self.tab);
+        let is_del = _mm_cmpeq_epi8(dat, self.del);
+        let bad = _mm_xor_si128(lt_low, _mm_or_si128(is_tab, is_del));
+        _mm_movemask_epi8(bad) as u32
+    }
+
+    #[inline(always)]
+    unsafe fn match_value_inline(&self, src: &[u8]) -> usize {
+        let len = src.len();
+        let ptr = src.as_ptr();
+        if len >= 16 {
+            let mask = self.invalid_mask_16(ptr);
+            if mask != 0 {
+                return mask.trailing_zeros() as usize;
+            }
+            let end = len - 16;
+            let mut pos = 16usize;
+            while pos <= end {
+                let mask = self.invalid_mask_16(ptr.add(pos));
+                if mask != 0 {
+                    return pos + mask.trailing_zeros() as usize;
+                }
+                pos += 16;
+            }
+            if pos < len {
+                let mask = self.invalid_mask_16(ptr.add(end));
+                if mask != 0 {
+                    return end + mask.trailing_zeros() as usize;
+                }
+            }
+            return len;
+        }
+        let mut pos = 0usize;
+        if len >= super::swar::BLOCK_SIZE {
+            let (x, mask) = super::swar::header_value_word_mask(ptr);
+            if mask != 0 {
+                let p = super::swar::first_byte_pos(mask);
+                if ((x >> (p * 8)) as u8) != b'\t' {
+                    return p;
+                }
+                pos = p + 1;
+            } else {
+                pos = super::swar::BLOCK_SIZE;
+            }
+        }
+        while pos < len {
+            if !super::is_header_value_byte(*ptr.add(pos)) {
+                return pos;
+            }
+            pos += 1;
+        }
+        len
+    }
+}
+
+// SAFETY: `match_name` and `match_value_inline` never return more than `src.len()`.
 unsafe impl HeaderMatcher for Sse2HeaderMatcher {
     #[inline(always)]
     unsafe fn new() -> Self {
-        Self
+        Self {
+            low_m1: _mm_set1_epi8(0x1f),
+            tab: _mm_set1_epi8(0x09),
+            del: _mm_set1_epi8(0x7f),
+        }
     }
 
     #[inline(always)]
@@ -77,12 +145,12 @@ unsafe impl HeaderMatcher for Sse2HeaderMatcher {
 
     #[inline(always)]
     unsafe fn match_value(&self, src: &[u8]) -> usize {
-        super::swar::match_header_value_x86_prefix(src, match_header_value_long)
+        self.match_value_inline(src)
     }
 }
 
 #[allow(dead_code)]
-#[inline]
+#[inline(never)]
 #[target_feature(enable = "sse2")]
 pub(crate) unsafe fn parse_headers_block<'h>(
     src: &[u8],
@@ -97,6 +165,7 @@ pub(crate) unsafe fn parse_headers_block<'h>(
 // bitmap entry, the high nibble a bit in it. `pshufb` returns 0 for indices
 // with the top bit set, so bytes >= 0x80 are rejected.
 #[cfg(any(feature = "std", target_feature = "ssse3", test))]
+#[allow(dead_code)]
 #[inline(never)]
 #[target_feature(enable = "ssse3")]
 pub(crate) unsafe fn match_header_name_long(src: &[u8]) -> usize {
@@ -144,6 +213,7 @@ pub(crate) unsafe fn match_header_name_long(src: &[u8]) -> usize {
     super::swar::match_header_name_short(src)
 }
 
+#[allow(dead_code)]
 #[inline(never)]
 #[target_feature(enable = "sse2")]
 pub(crate) unsafe fn match_uri_long(src: &[u8]) -> usize {
@@ -191,6 +261,7 @@ pub(crate) unsafe fn match_uri_long(src: &[u8]) -> usize {
 
 /// Like [`match_uri_long`], but also stops at bytes `0x80..=0xFF`, and
 /// records the cursor position of the first `?` in `query` if it is `None`.
+#[allow(dead_code)]
 #[inline(never)]
 #[target_feature(enable = "sse2")]
 pub(crate) unsafe fn match_uri_ascii_long(
@@ -467,6 +538,119 @@ fn sse2_parse_headers_block_matches_swar() {
     assert_eq!(parsed_sse.consumed, parsed_swar.consumed);
     assert_eq!(parsed_sse.status, parsed_swar.status);
     assert_eq!(parsed_sse.headers, parsed_swar.headers);
+}
+
+/// STATEMENT: `Sse2HeaderMatcher::match_value` matches `HEADER_VALUE_MAP`
+/// across lengths `0..=70` and every byte `0..=255`, and
+/// `sse2::parse_headers_block` matches `swar::parse_headers_block` on HTAB,
+/// obs-text, trailing OWS, bare LF, invalid bytes, `Full`, and byte-by-byte
+/// `Partial` resume.
+///
+/// HOW:
+/// - When SSE2 is supported, scan lengths `0..=70` with all 256 byte values
+///   through `Sse2HeaderMatcher::match_value` and verify against
+///   `HEADER_VALUE_MAP`.
+/// - Run `sse2::parse_headers_block` vs `swar::parse_headers_block` on a block
+///   containing HTAB, obs-text `0x80..=0xFF`, OWS, bare LF, and short/long
+///   values for complete, `Full`, byte-by-byte `Partial`, and invalid-byte
+///   cases.
+#[test]
+fn sse2_matcher_and_parse_headers_block_boundaries() {
+    if !is_x86_feature_detected!("sse2") {
+        return;
+    }
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn check_value(src: &[u8]) -> usize {
+        let m = Sse2HeaderMatcher::new();
+        m.match_value(src)
+    }
+
+    #[allow(clippy::undocumented_unsafe_blocks)]
+    unsafe {
+        assert_eq!(check_value(b""), 0);
+        for len in 1..=70 {
+            let mut positions = vec![0, len / 2, len - 1];
+            for &p in &[7, 8, 15, 16, 31, 32, 47, 48] {
+                if p < len && !positions.contains(&p) {
+                    positions.push(p);
+                }
+            }
+            for &pos in &positions {
+                for (b, allowed) in crate::utils::HEADER_VALUE_MAP.iter().copied().enumerate() {
+                    let mut buf = vec![b'a'; len];
+                    buf[pos] = b as u8;
+                    let want = if allowed { len } else { pos };
+                    assert_eq!(
+                        check_value(&buf),
+                        want,
+                        "sse2 value len={len} pos={pos} byte={b:#04x}"
+                    );
+                }
+            }
+        }
+        for len in 2..=36 {
+            let mut buf = vec![b'v'; len];
+            buf[0] = b'\t';
+            buf[len - 1] = b'\r';
+            assert_eq!(check_value(&buf), len - 1, "sse2 htab-prefix len={len}");
+        }
+    }
+
+    let mut raw = Vec::new();
+    raw.extend_from_slice(b"Host: example.com \t\r\n");
+    raw.extend_from_slice(b"X-Tab-Obs:\ta\tb ");
+    raw.extend(0x80u8..=0xffu8);
+    raw.extend_from_slice(b" \n");
+    raw.extend_from_slice(b"X-Med: 0123456789abcdef0123456789abcdef\r\n");
+    raw.extend_from_slice(b"A: b\r\n\r\n");
+
+    let mut hdr_e = Header::default();
+    let mut st_e = State::default();
+    let mut hdr_s = Header::default();
+    let mut st_s = State::default();
+    let mut e_off = 0;
+    let mut s_off = 0;
+    for end in 1..=raw.len() {
+        let mut oe = [MaybeUninit::uninit(); 2];
+        let mut os = [MaybeUninit::uninit(); 2];
+        #[allow(clippy::undocumented_unsafe_blocks)]
+        let pe = unsafe { parse_headers_block(&raw[e_off..end], &mut oe, &mut hdr_e, &mut st_e) }
+            .unwrap();
+        let ps = super::swar::parse_headers_block(&raw[s_off..end], &mut os, &mut hdr_s, &mut st_s)
+            .unwrap();
+        assert_eq!(pe.status, ps.status, "sse2 partial status end={end}");
+        assert_eq!(pe.consumed, ps.consumed, "sse2 partial consumed end={end}");
+        assert_eq!(pe.headers, ps.headers, "sse2 partial headers end={end}");
+        e_off += pe.consumed;
+        s_off += ps.consumed;
+        if pe.status == crate::HeadersStatus::Complete {
+            break;
+        }
+    }
+    assert_eq!(e_off, raw.len());
+
+    // Invalid value byte rejection across < 16 and >= 16 tails.
+    for bad in [0x00u8, 0x0b, 0x1f, 0x7f] {
+        for pad in [0usize, 8, 16, 40] {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"X-Bad: ");
+            buf.extend(core::iter::repeat_n(b'a', pad));
+            buf.push(bad);
+            buf.extend_from_slice(b"z\r\n\r\n");
+            let mut out = [MaybeUninit::uninit(); 4];
+            #[allow(clippy::undocumented_unsafe_blocks)]
+            let res = unsafe {
+                parse_headers_block(
+                    &buf,
+                    &mut out,
+                    &mut Header::default(),
+                    &mut State::default(),
+                )
+            };
+            assert_eq!(res.unwrap_err(), Error::HeaderValue);
+        }
+    }
 }
 
 #[allow(clippy::missing_safety_doc)]

@@ -36,7 +36,20 @@ unsafe impl HeaderMatcher for SwarHeaderMatcher {
 }
 
 #[allow(dead_code)]
-#[inline]
+#[cfg_attr(
+    all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        not(httparse_disable_simd),
+    ),
+    inline(never)
+)]
+#[cfg_attr(
+    not(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        not(httparse_disable_simd),
+    )),
+    inline
+)]
 pub(crate) fn parse_headers_block<'h>(
     src: &[u8],
     out: &'h mut [MaybeUninit<Header>],
@@ -78,7 +91,7 @@ pub(crate) fn match_header_name_slice(src: &[u8]) -> usize {
 /// Returns `(word, mask)` for one `BLOCK_SIZE` word at `ptr`, where `mask` has
 /// bit 7 set in every byte lane that is invalid or HTAB (`0x09`).
 #[inline(always)]
-unsafe fn header_value_word_mask(ptr: *const u8) -> (usize, usize) {
+pub(super) unsafe fn header_value_word_mask(ptr: *const u8) -> (usize, usize) {
     const BM: usize = uniform_block(0x20);
     const ONE: usize = uniform_block(0x01);
     const DEL: usize = uniform_block(0x7f);
@@ -228,7 +241,7 @@ pub(crate) unsafe fn match_header_value_x86_prefix(
 }
 
 // Adapt block-size to match native register size, i.e: 32bit => 4, 64bit => 8
-const BLOCK_SIZE: usize = core::mem::size_of::<usize>();
+pub(super) const BLOCK_SIZE: usize = core::mem::size_of::<usize>();
 type ByteBlock = [u8; BLOCK_SIZE];
 
 #[allow(dead_code)]
@@ -578,8 +591,8 @@ fn match_uri_ascii_masks_8_swar(block: ByteBlock) -> (usize, usize) {
     (lt | eq_del | x, q_raw)
 }
 
-#[inline]
-fn first_byte_pos(mask: usize) -> usize {
+#[inline(always)]
+pub(super) fn first_byte_pos(mask: usize) -> usize {
     (mask.trailing_zeros() >> 3) as usize
 }
 

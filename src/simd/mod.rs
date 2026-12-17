@@ -89,9 +89,8 @@ pub use self::swar::*;
 
 #[cfg(all(
     not(any(httparse_disable_simd, miri)),
-    any(feature = "std", target_feature = "sse2",),
-    not(target_feature = "avx2"),
-    any(target_arch = "x86", target_arch = "x86_64",),
+    any(feature = "std", target_feature = "sse2", target_feature = "avx2"),
+    any(target_arch = "x86", target_arch = "x86_64"),
 ))]
 mod sse2;
 
@@ -185,6 +184,10 @@ mod sse2_compile_time {
         hdr: &mut crate::Header,
         st: &mut crate::State,
     ) -> core::result::Result<crate::ParsedHeaders<'h>, crate::Error> {
+        if src.len() < 18 {
+            return super::swar::parse_headers_block(src, out, hdr, st);
+        }
+        // SAFETY: `sse2` target feature is enabled at compile time.
         unsafe { super::sse2::parse_headers_block(src, out, hdr, st) }
     }
 }
@@ -256,6 +259,14 @@ mod avx2_compile_time {
         hdr: &mut crate::Header,
         st: &mut crate::State,
     ) -> core::result::Result<crate::ParsedHeaders<'h>, crate::Error> {
+        if src.len() < 18 {
+            return super::swar::parse_headers_block(src, out, hdr, st);
+        }
+        if src.len() < 34 {
+            // SAFETY: `avx2` implies `sse2`.
+            return unsafe { super::sse2::parse_headers_block(src, out, hdr, st) };
+        }
+        // SAFETY: `avx2` target feature is enabled at compile time.
         unsafe { super::avx2::parse_headers_block(src, out, hdr, st) }
     }
 }
@@ -392,8 +403,7 @@ mod tests {
 
         #[cfg(all(
             not(any(httparse_disable_simd, miri)),
-            any(feature = "std", target_feature = "sse2"),
-            not(target_feature = "avx2"),
+            any(feature = "std", target_feature = "sse2", target_feature = "avx2"),
             any(target_arch = "x86", target_arch = "x86_64"),
         ))]
         if std::is_x86_feature_detected!("sse2") {
@@ -492,8 +502,7 @@ mod tests {
 
         #[cfg(all(
             not(any(httparse_disable_simd, miri)),
-            any(feature = "std", target_feature = "sse2"),
-            not(target_feature = "avx2"),
+            any(feature = "std", target_feature = "sse2", target_feature = "avx2"),
             any(target_arch = "x86", target_arch = "x86_64"),
         ))]
         if std::is_x86_feature_detected!("sse2") {

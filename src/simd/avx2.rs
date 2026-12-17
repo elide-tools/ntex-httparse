@@ -91,30 +91,230 @@ pub(crate) unsafe fn match_header_value_long(src: &[u8]) -> usize {
     super::swar::match_header_value_swar_long(src)
 }
 
+/// Hoisted AVX2 constants for [`parse_headers_block`].
+///
+/// Only the three header-value byte thresholds stay live in YMM registers across
+/// the header block (`low_m1`, `tab`, `del`), fitting together with 3 scratch
+/// YMM registers inside Windows x64's 6 volatile YMM registers (`ymm0..ymm5`)
+/// with zero callee-saved XMM spills in the prologue/epilogue.
+/// Values with >= 512 remaining bytes hand off after the first 32 bytes to the
+/// out-of-line 64-byte unrolled loop in [`match_header_value_long_64`]; names
+/// longer than 16 bytes hand off to [`match_header_name_long`].
 #[allow(dead_code)]
-pub(crate) struct Avx2HeaderMatcher;
+pub(crate) struct Avx2HeaderMatcher {
+    low_m1: __m256i,
+    tab: __m256i,
+    del: __m256i,
+}
 
-// SAFETY: `match_header_name_slice` and `match_header_value_x86_prefix` (with
-// `match_header_value_long`) never return more than `src.len()`.
+#[allow(dead_code)]
+impl Avx2HeaderMatcher {
+    #[inline(always)]
+    unsafe fn invalid_value_vec_32(&self, ptr: *const u8) -> __m256i {
+        let dat = _mm256_loadu_si256(ptr.cast());
+        let lt_low = _mm256_cmpeq_epi8(_mm256_min_epu8(dat, self.low_m1), dat);
+        let is_tab = _mm256_cmpeq_epi8(dat, self.tab);
+        let is_del = _mm256_cmpeq_epi8(dat, self.del);
+        // `is_tab` (0x09) is a subset of `lt_low` (<= 0x1f), while `is_del` (0x7f)
+        // is disjoint from both, so `lt_low ^ (is_tab | is_del)` clears 0x09 and
+        // sets 0x7f in 3 cycles instead of 4.
+        _mm256_xor_si256(lt_low, _mm256_or_si256(is_tab, is_del))
+    }
+
+    #[inline(always)]
+    unsafe fn invalid_value_mask_32(&self, ptr: *const u8) -> u32 {
+        _mm256_movemask_epi8(self.invalid_value_vec_32(ptr)) as u32
+    }
+}
+
+// SAFETY: `match_name` and `match_value` never return more than `src.len()`.
 unsafe impl HeaderMatcher for Avx2HeaderMatcher {
     #[inline(always)]
     unsafe fn new() -> Self {
-        Self
+        Self {
+            low_m1: _mm256_set1_epi8(0x1f),
+            tab: _mm256_set1_epi8(0x09),
+            del: _mm256_set1_epi8(0x7f),
+        }
     }
 
     #[inline(always)]
     unsafe fn match_name(&self, src: &[u8]) -> usize {
-        super::swar::match_header_name_slice(src)
+        let len = src.len();
+        let ptr = src.as_ptr();
+        // Compact fast path for names up to 16 bytes so the header block loop
+        // stays small in the DSB/uop cache; hands longer names to the cold
+        // AVX2 `vpshufb` scanner.
+        let fast_end = len.min(17);
+        let mut pos = 0usize;
+        while pos < fast_end {
+            if !crate::utils::is_header_name_token(*ptr.add(pos)) {
+                return pos;
+            }
+            pos += 1;
+        }
+        if pos == len {
+            return len;
+        }
+        pos + match_header_name_long(core::slice::from_raw_parts(ptr.add(pos), len - pos))
     }
 
     #[inline(always)]
     unsafe fn match_value(&self, src: &[u8]) -> usize {
-        super::swar::match_header_value_x86_prefix(src, match_header_value_long)
+        let len = src.len();
+        let ptr = src.as_ptr();
+        if len < 32 {
+            return match_header_value_short(src);
+        }
+        let mask = self.invalid_value_mask_32(ptr);
+        if mask != 0 {
+            return mask.trailing_zeros() as usize;
+        }
+        if len >= 512 {
+            return 32
+                + match_header_value_long_64(core::slice::from_raw_parts(ptr.add(32), len - 32));
+        }
+        let end = len - 32;
+        let mut pos = 32usize;
+        while pos <= end {
+            let mask = self.invalid_value_mask_32(ptr.add(pos));
+            if mask != 0 {
+                return pos + mask.trailing_zeros() as usize;
+            }
+            pos += 32;
+        }
+        if pos < len {
+            let mask = self.invalid_value_mask_32(ptr.add(end));
+            if mask != 0 {
+                return end + mask.trailing_zeros() as usize;
+            }
+        }
+        len
     }
 }
 
+/// Out-of-line `< 32`-byte tail scanner for [`Avx2HeaderMatcher::match_value`].
+/// Keeping the short-tail SWAR/16B logic out of [`parse_headers_block`] avoids
+/// GPR spills in the main `>= 32`-byte header loop.
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+unsafe fn match_header_value_short(src: &[u8]) -> usize {
+    let len = src.len();
+    let ptr = src.as_ptr();
+    if len >= 16 {
+        let low_m1 = _mm_set1_epi8(0x1f);
+        let tab = _mm_set1_epi8(0x09);
+        let del = _mm_set1_epi8(0x7f);
+
+        let dat0 = _mm_loadu_si128(ptr.cast());
+        let lt0 = _mm_cmpeq_epi8(_mm_min_epu8(dat0, low_m1), dat0);
+        let td0 = _mm_or_si128(_mm_cmpeq_epi8(dat0, tab), _mm_cmpeq_epi8(dat0, del));
+        let mask0 = _mm_movemask_epi8(_mm_xor_si128(lt0, td0)) as u32;
+        if mask0 != 0 {
+            return mask0.trailing_zeros() as usize;
+        }
+        if len > 16 {
+            let tail = len - 16;
+            let dat1 = _mm_loadu_si128(ptr.add(tail).cast());
+            let lt1 = _mm_cmpeq_epi8(_mm_min_epu8(dat1, low_m1), dat1);
+            let td1 = _mm_or_si128(_mm_cmpeq_epi8(dat1, tab), _mm_cmpeq_epi8(dat1, del));
+            let mask1 = _mm_movemask_epi8(_mm_xor_si128(lt1, td1)) as u32;
+            if mask1 != 0 {
+                return tail + mask1.trailing_zeros() as usize;
+            }
+        }
+        return len;
+    }
+    let mut pos = 0usize;
+    if len >= super::swar::BLOCK_SIZE {
+        let (x, mask) = super::swar::header_value_word_mask(ptr);
+        if mask != 0 {
+            let p = super::swar::first_byte_pos(mask);
+            if ((x >> (p * 8)) as u8) != b'\t' {
+                return p;
+            }
+            pos = p + 1;
+        } else {
+            pos = super::swar::BLOCK_SIZE;
+        }
+    }
+    while pos < len {
+        if !super::is_header_value_byte(*ptr.add(pos)) {
+            return pos;
+        }
+        pos += 1;
+    }
+    len
+}
+
+/// Out-of-line 64-byte unrolled AVX2 scanner for very long header values
+/// (>= 512 bytes remaining at `match_value` entry, so >= 480 bytes left here).
+/// Keeping this 2x32B loop out of [`parse_headers_block`] keeps the block hot
+/// loop within Windows x64's 6 volatile YMM registers (`ymm0..ymm5`) and avoids
+/// GPR/LSR spills per header.
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+unsafe fn match_header_value_long_64(src: &[u8]) -> usize {
+    let len = src.len();
+    let ptr = src.as_ptr();
+    let low_m1 = _mm256_set1_epi8(0x1f);
+    let tab = _mm256_set1_epi8(0x09);
+    let del = _mm256_set1_epi8(0x7f);
+
+    let mut pos = 0usize;
+    while pos + 64 <= len {
+        let dat0 = _mm256_loadu_si256(ptr.add(pos).cast());
+        let dat1 = _mm256_loadu_si256(ptr.add(pos + 32).cast());
+
+        let lt0 = _mm256_cmpeq_epi8(_mm256_min_epu8(dat0, low_m1), dat0);
+        let tb0 = _mm256_cmpeq_epi8(dat0, tab);
+        let dl0 = _mm256_cmpeq_epi8(dat0, del);
+        let inv0 = _mm256_xor_si256(lt0, _mm256_or_si256(tb0, dl0));
+
+        let lt1 = _mm256_cmpeq_epi8(_mm256_min_epu8(dat1, low_m1), dat1);
+        let tb1 = _mm256_cmpeq_epi8(dat1, tab);
+        let dl1 = _mm256_cmpeq_epi8(dat1, del);
+        let inv1 = _mm256_xor_si256(lt1, _mm256_or_si256(tb1, dl1));
+
+        if _mm256_movemask_epi8(_mm256_or_si256(inv0, inv1)) != 0 {
+            let m0 = _mm256_movemask_epi8(inv0) as u32;
+            if m0 != 0 {
+                return pos + m0.trailing_zeros() as usize;
+            }
+            let m1 = _mm256_movemask_epi8(inv1) as u32;
+            return pos + 32 + m1.trailing_zeros() as usize;
+        }
+        pos += 64;
+    }
+    if pos + 32 <= len {
+        let dat = _mm256_loadu_si256(ptr.add(pos).cast());
+        let lt = _mm256_cmpeq_epi8(_mm256_min_epu8(dat, low_m1), dat);
+        let tb = _mm256_cmpeq_epi8(dat, tab);
+        let dl = _mm256_cmpeq_epi8(dat, del);
+        let mask = _mm256_movemask_epi8(_mm256_xor_si256(lt, _mm256_or_si256(tb, dl))) as u32;
+        if mask != 0 {
+            return pos + mask.trailing_zeros() as usize;
+        }
+        pos += 32;
+    }
+    if pos < len {
+        let tail = len - 32;
+        let dat = _mm256_loadu_si256(ptr.add(tail).cast());
+        let lt = _mm256_cmpeq_epi8(_mm256_min_epu8(dat, low_m1), dat);
+        let tb = _mm256_cmpeq_epi8(dat, tab);
+        let dl = _mm256_cmpeq_epi8(dat, del);
+        let mask = _mm256_movemask_epi8(_mm256_xor_si256(lt, _mm256_or_si256(tb, dl))) as u32;
+        if mask != 0 {
+            return tail + mask.trailing_zeros() as usize;
+        }
+    }
+    len
+}
+
 #[allow(dead_code)]
-#[inline]
+#[inline(never)]
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn parse_headers_block<'h>(
     src: &[u8],
@@ -125,6 +325,7 @@ pub(crate) unsafe fn parse_headers_block<'h>(
     parse_headers_with_matcher::<Avx2HeaderMatcher>(src, out, hdr, st)
 }
 
+#[cold]
 #[inline(never)]
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn match_header_name_long(src: &[u8]) -> usize {
@@ -574,6 +775,306 @@ fn avx2_code_matches_header_name_chars_table() {
         }
         check_multiblock(match_header_name_vectored, b':');
     }
+}
+
+/// STATEMENT: `Avx2HeaderMatcher` matches `HEADER_VALUE_MAP` and `TOKEN_MAP`
+/// across every byte value (`0..=255`) and across all short, 16-byte, 32-byte,
+/// overlapping-tail, and `>= 512`-byte 64-byte-unrolled length boundaries.
+///
+/// HOW:
+/// - When AVX2 is supported, invoke `Avx2HeaderMatcher::match_value` across
+///   lengths `0..=130` plus `>= 512` boundary lengths with all 256 byte values
+///   at start/middle/boundary/end offsets, and verify against
+///   `HEADER_VALUE_MAP`.
+/// - Invoke `Avx2HeaderMatcher::match_name` across lengths `0..=130` with all
+///   256 byte values at start/middle/16B-handoff/end offsets, and verify
+///   against `TOKEN_MAP`.
+#[test]
+fn avx2_header_matcher_boundaries_and_all_bytes() {
+    if !is_x86_feature_detected!("avx2") {
+        return;
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn check_value(src: &[u8]) -> usize {
+        let m = Avx2HeaderMatcher::new();
+        m.match_value(src)
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn check_name(src: &[u8]) -> usize {
+        let m = Avx2HeaderMatcher::new();
+        m.match_name(src)
+    }
+
+    #[allow(clippy::undocumented_unsafe_blocks)]
+    unsafe {
+        assert_eq!(check_value(b""), 0);
+        assert_eq!(check_name(b""), 0);
+
+        let value_lens: Vec<usize> = (1..=130)
+            .chain([479, 480, 511, 512, 513, 543, 544, 545, 575, 576, 577, 640])
+            .collect();
+        for &len in &value_lens {
+            let mut positions = vec![0, len / 2, len - 1];
+            for &p in &[7, 8, 15, 16, 31, 32, 63, 64, 95, 96, 511, 512, 543, 575] {
+                if p < len && !positions.contains(&p) {
+                    positions.push(p);
+                }
+            }
+            for &pos in &positions {
+                for (b, allowed) in crate::utils::HEADER_VALUE_MAP.iter().copied().enumerate() {
+                    let mut buf = vec![b'a'; len];
+                    buf[pos] = b as u8;
+                    let want = if allowed { len } else { pos };
+                    assert_eq!(
+                        check_value(&buf),
+                        want,
+                        "value len={len} pos={pos} byte={b:#04x}"
+                    );
+                }
+            }
+        }
+
+        // Verify HTAB followed by a later invalid byte inside the short SWAR
+        // path (`< 16`) as well as the 16B and 32B SIMD paths.
+        for len in 2..=70 {
+            let mut buf = vec![b'v'; len];
+            buf[0] = b'\t';
+            buf[len - 1] = b'\r';
+            assert_eq!(check_value(&buf), len - 1, "htab-prefix len={len}");
+        }
+
+        for len in 1..=130 {
+            let mut positions = vec![0, len / 2, len - 1];
+            for &p in &[7, 8, 15, 16, 17, 31, 32, 47, 48, 63, 64] {
+                if p < len && !positions.contains(&p) {
+                    positions.push(p);
+                }
+            }
+            for &pos in &positions {
+                for (b, allowed) in crate::utils::TOKEN_MAP.iter().copied().enumerate() {
+                    let mut buf = vec![b'x'; len];
+                    buf[pos] = b as u8;
+                    let want = if allowed { len } else { pos };
+                    assert_eq!(
+                        check_name(&buf),
+                        want,
+                        "name len={len} pos={pos} byte={b:#04x}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// STATEMENT: `avx2::parse_headers_block` matches `swar::parse_headers_block`
+/// on complete blocks (short/long names and values, HTAB, obs-text, trailing
+/// OWS, bare LF, overlapping tails) and `HeadersStatus::Full` resumption.
+///
+/// HOW:
+/// - Build a block spanning names up to 65 bytes, values up to 608 bytes
+///   (crossing the 16B, 32B, and 512B boundaries), HTAB, obs-text `0x80..=0xFF`,
+///   leading/trailing SP+HTAB OWS, bare LF, and a short final header (`< 32B`
+///   tail), and assert `avx2::parse_headers_block` matches
+///   `swar::parse_headers_block` for full parsing and 2-slot `Full` resumption.
+#[test]
+fn avx2_parse_headers_block_matches_swar() {
+    if !is_x86_feature_detected!("avx2") {
+        return;
+    }
+
+    let raw = sample_avx2_headers_block();
+
+    // 1. Full block parse.
+    let mut out_avx = [MaybeUninit::uninit(); 16];
+    let mut hdr_avx = Header::default();
+    let mut st_avx = State::default();
+    #[allow(clippy::undocumented_unsafe_blocks)]
+    let parsed_avx =
+        unsafe { parse_headers_block(&raw, &mut out_avx, &mut hdr_avx, &mut st_avx) }.unwrap();
+
+    let mut out_swar = [MaybeUninit::uninit(); 16];
+    let mut hdr_swar = Header::default();
+    let mut st_swar = State::default();
+    let parsed_swar =
+        super::swar::parse_headers_block(&raw, &mut out_swar, &mut hdr_swar, &mut st_swar).unwrap();
+
+    assert_eq!(parsed_avx.status, crate::HeadersStatus::Complete);
+    assert_eq!(parsed_avx.consumed, raw.len());
+    assert_eq!(parsed_avx.consumed, parsed_swar.consumed);
+    assert_eq!(parsed_avx.status, parsed_swar.status);
+    assert_eq!(parsed_avx.headers, parsed_swar.headers);
+
+    // 2. HeadersStatus::Full with a 2-slot output slice and resume.
+    let mut collected_avx = Vec::new();
+    let mut pos = 0;
+    let mut hdr = Header::default();
+    let mut st = State::default();
+    loop {
+        let mut out = [MaybeUninit::uninit(); 2];
+        #[allow(clippy::undocumented_unsafe_blocks)]
+        let p = unsafe { parse_headers_block(&raw[pos..], &mut out, &mut hdr, &mut st) }.unwrap();
+        for h in p.headers {
+            collected_avx.push((
+                &raw[pos + h.name.start..pos + h.name.end],
+                &raw[pos + h.value.start..pos + h.value.end],
+            ));
+        }
+        pos += p.consumed;
+        match p.status {
+            crate::HeadersStatus::Complete => break,
+            crate::HeadersStatus::Full => {}
+            crate::HeadersStatus::Partial => panic!("unexpected Partial on full buffer"),
+        }
+    }
+    assert_eq!(pos, raw.len());
+    let expected_pairs: Vec<(&[u8], &[u8])> = parsed_swar
+        .headers
+        .iter()
+        .map(|h| {
+            (
+                &raw[h.name.start..h.name.end],
+                &raw[h.value.start..h.value.end],
+            )
+        })
+        .collect();
+    assert_eq!(collected_avx, expected_pairs);
+}
+
+/// STATEMENT: `avx2::parse_headers_block` matches `swar::parse_headers_block`
+/// across byte-by-byte `HeadersStatus::Partial` streaming resume and rejects
+/// invalid header name and value bytes across all length tiers.
+///
+/// HOW:
+/// - Stream `sample_avx2_headers_block()` 1 byte at a time through both
+///   `avx2::parse_headers_block` and `swar::parse_headers_block`, asserting
+///   identical status, consumed byte counts, and parsed headers at every step.
+/// - Inject invalid control/DEL/non-token bytes at short, 16B, 32B, and 600B
+///   offsets in names and values and assert `Error::HeaderName` /
+///   `Error::HeaderValue` match SWAR.
+#[test]
+fn avx2_parse_headers_block_partial_and_errors() {
+    if !is_x86_feature_detected!("avx2") {
+        return;
+    }
+
+    let raw = sample_avx2_headers_block();
+
+    let mut hdr_a = Header::default();
+    let mut st_a = State::default();
+    let mut hdr_s = Header::default();
+    let mut st_s = State::default();
+    let mut a_done = false;
+    let mut a_off = 0;
+    let mut s_off = 0;
+    for end in 1..=raw.len() {
+        let mut out_a = [MaybeUninit::uninit(); 16];
+        let mut out_s = [MaybeUninit::uninit(); 16];
+        #[allow(clippy::undocumented_unsafe_blocks)]
+        let pa =
+            unsafe { parse_headers_block(&raw[a_off..end], &mut out_a, &mut hdr_a, &mut st_a) }
+                .unwrap();
+        let ps =
+            super::swar::parse_headers_block(&raw[s_off..end], &mut out_s, &mut hdr_s, &mut st_s)
+                .unwrap();
+        assert_eq!(pa.status, ps.status, "partial status at end={end}");
+        assert_eq!(pa.consumed, ps.consumed, "partial consumed at end={end}");
+        assert_eq!(pa.headers, ps.headers, "partial headers at end={end}");
+        a_off += pa.consumed;
+        s_off += ps.consumed;
+        if pa.status == crate::HeadersStatus::Complete {
+            a_done = true;
+            break;
+        }
+    }
+    assert!(a_done);
+    assert_eq!(a_off, raw.len());
+
+    for bad in [0x00u8, 0x08, 0x0b, 0x1f, 0x7f] {
+        for pad in [0usize, 15, 32, 600] {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"X-Bad: ");
+            buf.extend(core::iter::repeat_n(b'a', pad));
+            buf.push(bad);
+            buf.extend_from_slice(b"tail\r\n\r\n");
+
+            let mut oa = [MaybeUninit::uninit(); 4];
+            let mut os = [MaybeUninit::uninit(); 4];
+            #[allow(clippy::undocumented_unsafe_blocks)]
+            let ra = unsafe {
+                parse_headers_block(&buf, &mut oa, &mut Header::default(), &mut State::default())
+            };
+            let rs = super::swar::parse_headers_block(
+                &buf,
+                &mut os,
+                &mut Header::default(),
+                &mut State::default(),
+            );
+            assert_eq!(
+                ra.unwrap_err(),
+                Error::HeaderValue,
+                "bad={bad:#04x} pad={pad}"
+            );
+            assert_eq!(
+                rs.unwrap_err(),
+                Error::HeaderValue,
+                "bad={bad:#04x} pad={pad}"
+            );
+        }
+    }
+    for bad in [0x00u8, 0x1f, b' ', 0x7f, 0x80] {
+        for pad in [1usize, 16, 40] {
+            let mut buf = vec![b'A'; pad];
+            buf.push(bad);
+            buf.extend_from_slice(b": val\r\n\r\n");
+
+            let mut oa = [MaybeUninit::uninit(); 4];
+            let mut os = [MaybeUninit::uninit(); 4];
+            #[allow(clippy::undocumented_unsafe_blocks)]
+            let ra = unsafe {
+                parse_headers_block(&buf, &mut oa, &mut Header::default(), &mut State::default())
+            };
+            let rs = super::swar::parse_headers_block(
+                &buf,
+                &mut os,
+                &mut Header::default(),
+                &mut State::default(),
+            );
+            assert_eq!(
+                ra.unwrap_err(),
+                Error::HeaderName,
+                "bad={bad:#04x} pad={pad}"
+            );
+            assert_eq!(
+                rs.unwrap_err(),
+                Error::HeaderName,
+                "bad={bad:#04x} pad={pad}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+fn sample_avx2_headers_block() -> Vec<u8> {
+    let long_name = "X-".to_string() + &"LongName".repeat(8);
+    let med_val = "0123456789abcdef".repeat(3);
+    let long_val = "abcdefghijklmnopqrstuvwxyz012345".repeat(19); // 608 bytes >= 512
+    let mut raw = Vec::new();
+    raw.extend_from_slice(b"Host: example.com \t \r\n");
+    raw.extend_from_slice(b"X-Empty:   \t\r\n");
+    raw.extend_from_slice(b"X-Tab-Obs:\tfoo\tbar ");
+    raw.extend(0x80u8..=0xffu8);
+    raw.extend_from_slice(b" \t\n"); // bare LF + obs-text + OWS
+    raw.extend_from_slice(long_name.as_bytes());
+    raw.extend_from_slice(b": ");
+    raw.extend_from_slice(med_val.as_bytes());
+    raw.extend_from_slice(b"\r\n");
+    raw.extend_from_slice(b"X-Huge: ");
+    raw.extend_from_slice(long_val.as_bytes());
+    raw.extend_from_slice(b"\r\n");
+    raw.extend_from_slice(b"A: b\r\n\r\n"); // < 32B tail header
+    raw
 }
 
 #[cfg(test)]
