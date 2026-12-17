@@ -691,8 +691,7 @@ fn parse_target_inner(
         }
         // the plain scan does not stop at `?`
         if !*ascii && query.is_none() {
-            *query = bytes
-                .since(start)
+            *query = bytes.slice()[start..end]
                 .iter()
                 .position(|&b| b == b'?')
                 .map(|i| start + i);

@@ -154,57 +154,77 @@ pub(crate) unsafe fn match_header_value_x86_prefix(
     let ptr = src.as_ptr();
     let mut pos = 0usize;
 
-    let long_from = 'prefix: {
-        if len >= BLOCK_SIZE {
-            // SAFETY: `BLOCK_SIZE <= len`.
-            let (x, mask) = header_value_word_mask(ptr);
-            if mask != 0 {
-                // Fast exit for 1-byte values (e.g. `a: b\r\n`) where `\r` is at
-                // byte 0 after the caller already consumed the first value byte.
-                if (mask & 0x80) != 0 {
-                    if x as u8 == b'\t' {
-                        break 'prefix 1;
-                    }
-                    return 0;
-                }
-                let p = first_byte_pos(mask);
-                if *ptr.add(p) == b'\t' {
-                    break 'prefix p + 1;
-                }
-                return p;
-            }
-            pos = BLOCK_SIZE;
-            if pos + BLOCK_SIZE <= len {
-                // SAFETY: `pos + BLOCK_SIZE <= len`.
-                let (_, mask) = header_value_word_mask(ptr.add(pos));
+    'long: {
+        let mut tab_pos = 'tab: {
+            if len >= BLOCK_SIZE {
+                // SAFETY: `BLOCK_SIZE <= len`.
+                let (x, mask) = header_value_word_mask(ptr);
                 if mask != 0 {
+                    // Fast exit for 1-byte values (e.g. `a: b\r\n`) where `\r` is at
+                    // byte 0 after the caller already consumed the first value byte.
+                    if (mask & 0x80) != 0 {
+                        if x as u8 == b'\t' {
+                            break 'tab 1;
+                        }
+                        return 0;
+                    }
                     let p = first_byte_pos(mask);
-                    if *ptr.add(pos + p) == b'\t' {
-                        break 'prefix pos + p + 1;
+                    if *ptr.add(p) == b'\t' {
+                        break 'tab p + 1;
                     }
-                    return pos + p;
+                    return p;
                 }
-                pos += BLOCK_SIZE;
-                if pos + 16 <= len {
-                    // Catch exact-16-byte values (e.g. `Host: www.kittyhell.com\r\n`)
-                    // before paying an out-of-line call / SIMD transition.
-                    if !super::is_header_value_byte(*ptr.add(pos)) {
-                        return pos;
+                pos = BLOCK_SIZE;
+                if pos + BLOCK_SIZE <= len {
+                    // SAFETY: `pos + BLOCK_SIZE <= len`.
+                    let (_, mask) = header_value_word_mask(ptr.add(pos));
+                    if mask != 0 {
+                        let p = first_byte_pos(mask);
+                        if *ptr.add(pos + p) == b'\t' {
+                            break 'tab pos + p + 1;
+                        }
+                        return pos + p;
                     }
-                    break 'prefix pos;
+                    pos += BLOCK_SIZE;
+                    if pos + 16 <= len {
+                        // Catch exact-16-byte values (e.g. `Host: www.kittyhell.com\r\n`)
+                        // before paying an out-of-line call / SIMD transition.
+                        if !super::is_header_value_byte(*ptr.add(pos)) {
+                            return pos;
+                        }
+                        break 'long;
+                    }
                 }
             }
-        }
-        while pos < len {
-            // SAFETY: `pos < len`.
-            if !super::is_header_value_byte(*ptr.add(pos)) {
-                return pos;
+            while pos < len {
+                // SAFETY: `pos < len`.
+                if !super::is_header_value_byte(*ptr.add(pos)) {
+                    return pos;
+                }
+                pos += 1;
             }
-            pos += 1;
+            return pos;
+        };
+
+        // Tab in the first two words: finish the inline prefix scalar scan so
+        // short tabbed values avoid an out-of-line SIMD call (`vzeroupper`).
+        let can_long = len >= 2 * BLOCK_SIZE + 16;
+        let limit = if can_long { 2 * BLOCK_SIZE + 1 } else { len };
+        while tab_pos < limit {
+            // SAFETY: `tab_pos < limit <= len`.
+            if !super::is_header_value_byte(*ptr.add(tab_pos)) {
+                return tab_pos;
+            }
+            tab_pos += 1;
         }
-        return pos;
-    };
-    long_from + long(src.get_unchecked(long_from..))
+        if can_long {
+            break 'long;
+        }
+        return tab_pos;
+    }
+
+    // SAFETY: both `break 'long` paths verify `2 * BLOCK_SIZE + 16 <= len`.
+    2 * BLOCK_SIZE + long(src.get_unchecked(2 * BLOCK_SIZE..))
 }
 
 // Adapt block-size to match native register size, i.e: 32bit => 4, 64bit => 8
@@ -689,5 +709,64 @@ fn test_first_byte_pos() {
             *slot = 0x80;
         }
         assert_eq!(first_byte_pos(usize::from_le_bytes(seq)), i);
+    }
+}
+
+/// STATEMENT: `match_header_value_x86_prefix` finishes short values containing
+/// `\t` in the first two words inline without invoking the out-of-line `long`
+/// scanner, and hands off at `2 * BLOCK_SIZE` only when the value extends past
+/// byte `2 * BLOCK_SIZE` with at least 16 bytes remaining.
+///
+/// HOW:
+/// - Place `\t` at every index `0..2 * BLOCK_SIZE` inside a 64-byte buffer
+///   terminated by `\r` at every stop offset `tab + 1..=2 * BLOCK_SIZE`, and
+///   assert `match_header_value_x86_prefix` returns the exact stop offset
+///   without calling a panicking `long` callback.
+/// - Verify short-buffer tails (`len < 2 * BLOCK_SIZE + 16`) with leading `\t`
+///   never call `long`, and longer values (`stop > 2 * BLOCK_SIZE`,
+///   `len >= 2 * BLOCK_SIZE + 16`) invoke `long` at `2 * BLOCK_SIZE`.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[test]
+fn test_x86_prefix_short_tab_avoids_long() {
+    unsafe fn panic_long(_: &[u8]) -> usize {
+        panic!("unexpected out-of-line long scanner call for short tabbed value");
+    }
+
+    // Short tabbed values inside a large buffer (len = 64 >= 2*BLOCK_SIZE + 16).
+    for tab_pos in 0..2 * BLOCK_SIZE {
+        for stop in (tab_pos + 1)..=2 * BLOCK_SIZE {
+            let mut buf = [b'a'; 64];
+            buf[tab_pos] = b'\t';
+            if tab_pos + 2 < stop {
+                buf[tab_pos + 2] = b'\t';
+            }
+            buf[stop] = b'\r';
+            // SAFETY: `panic_long` is a valid function pointer and `buf` is a slice.
+            let n = unsafe { match_header_value_x86_prefix(&buf, panic_long) };
+            assert_eq!(n, stop, "tab_pos={tab_pos}, stop={stop}");
+        }
+    }
+
+    // Buffers shorter than `2 * BLOCK_SIZE + 16` never invoke `long` even if all valid.
+    for len in 1..(2 * BLOCK_SIZE + 16) {
+        for tab_pos in 0..len.min(2 * BLOCK_SIZE) {
+            let mut buf = [b'a'; 2 * BLOCK_SIZE + 16];
+            buf[tab_pos] = b'\t';
+            // SAFETY: `panic_long` is a valid function pointer and `&buf[..len]` is a slice.
+            let n = unsafe { match_header_value_x86_prefix(&buf[..len], panic_long) };
+            assert_eq!(n, len, "len={len}, tab_pos={tab_pos}");
+        }
+    }
+
+    // Values extending past `2 * BLOCK_SIZE` with `>= 16` bytes left hand off to `long`.
+    for tab_pos in 0..2 * BLOCK_SIZE {
+        for stop in (2 * BLOCK_SIZE + 1)..=48 {
+            let mut buf = [b'a'; 64];
+            buf[tab_pos] = b'\t';
+            buf[stop] = b'\r';
+            // SAFETY: `match_header_value_swar_long` never returns more than `src.len()`.
+            let n = unsafe { match_header_value_x86_prefix(&buf, match_header_value_swar_long) };
+            assert_eq!(n, stop, "long tab_pos={tab_pos}, stop={stop}");
+        }
     }
 }
