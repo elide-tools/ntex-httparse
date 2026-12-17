@@ -257,11 +257,12 @@ fn match_uri_swar_long(src: &[u8]) -> usize {
     while pos + BLOCK_SIZE <= len {
         // SAFETY: `pos + BLOCK_SIZE <= len`.
         let bytes8 = unsafe { ptr.add(pos).cast::<ByteBlock>().read_unaligned() };
-        let n = match_uri_char_8_swar(bytes8);
-        pos += n;
-        if n != BLOCK_SIZE {
-            return pos;
+        let inv_mask = match_uri_inv_mask_8_swar(bytes8);
+        if inv_mask == 0 {
+            pos += BLOCK_SIZE;
+            continue;
         }
+        return pos + first_byte_pos(inv_mask);
     }
     while pos < len {
         // SAFETY: `pos < len`.
@@ -512,28 +513,23 @@ const fn uniform_block(b: u8) -> usize {
     usize::from_ne_bytes([b; BLOCK_SIZE])
 }
 
-// A byte-wise range-check on an entire word/block,
-// ensuring all bytes in the word satisfy `33 <= (x != 127) <= 255`
+// Byte-wise mask for bytes outside URI (`33 <= (x != 127) <= 255`), bit 7 set
+// per lane. Uses little-endian lane order so subtraction borrows only flow to
+// higher byte indices and never corrupt the first matching lane.
 #[inline]
-fn match_uri_char_8_swar(block: ByteBlock) -> usize {
-    // 33 <= (x != 127) <= 255
-    const M: u8 = 0x21;
-    // uniform block full of exclamation mark (!) (33).
-    const BM: usize = uniform_block(M);
-    // uniform block full of 1.
+fn match_uri_inv_mask_8_swar(block: ByteBlock) -> usize {
+    const BM: usize = uniform_block(0x21);
     const ONE: usize = uniform_block(0x01);
-    // uniform block full of DEL (127).
     const DEL: usize = uniform_block(0x7f);
-    // uniform block full of 128.
     const M128: usize = uniform_block(128);
 
-    let x = usize::from_ne_bytes(block); // Really just a transmute
-    let lt = x.wrapping_sub(BM) & !x; // <= m
+    let x = usize::from_le_bytes(block);
+    let lt = x.wrapping_sub(BM) & !x; // <= 0x20
 
     let xor_del = x ^ DEL;
     let eq_del = xor_del.wrapping_sub(ONE) & !xor_del; // == DEL
 
-    offsetnz((lt | eq_del) & M128)
+    (lt | eq_del) & M128
 }
 
 // Byte-wise unmasked indicators for ASCII URI bytes (`0x21..=0x7E`): returns
@@ -584,24 +580,6 @@ fn match_uri_ascii_inv_mask_8_swar(block: ByteBlock) -> usize {
     (lt | eq_del | x) & M128
 }
 
-/// Check block to find offset of first non-zero byte
-// NOTE: Curiously `block.trailing_zeros() >> 3` appears to be slower, maybe revisit
-#[inline]
-fn offsetnz(block: usize) -> usize {
-    // fast path optimistic case (common for long valid sequences)
-    if block == 0 {
-        return BLOCK_SIZE;
-    }
-
-    // perf: rust will unroll this loop
-    for (i, b) in block.to_ne_bytes().iter().copied().enumerate() {
-        if b != 0 {
-            return i;
-        }
-    }
-    unreachable!()
-}
-
 #[test]
 fn test_is_header_value_block() {
     let is_header_value_block = |b: ByteBlock| {
@@ -636,9 +614,19 @@ fn test_is_header_value_block() {
     }
 }
 
+/// STATEMENT: The SWAR URI mask accepts exactly `URI_MAP` and reports the
+/// exact index of the first invalid byte without cross-lane borrow corruption.
+///
+/// HOW:
+/// - Check every uniform block `0..=255` matches `utils::is_uri_token`.
+/// - Place every byte `0..=255` at each lane `0..BLOCK_SIZE` in an `'a'`-filled
+///   block and verify the mask is zero iff valid and `first_byte_pos` equals
+///   the lane index otherwise.
+/// - Verify boundary pairs (`! `, `!\0`, `~\x7f`) adjacent in every lane pair
+///   report the invalid lane rather than the preceding valid boundary byte.
 #[test]
 fn test_is_uri_block() {
-    let is_uri_block = |b| match_uri_char_8_swar(b) == BLOCK_SIZE;
+    let is_uri_block = |b| match_uri_inv_mask_8_swar(b) == 0;
 
     // 0..33 => false
     for b in 0..33_u8 {
@@ -654,15 +642,52 @@ fn test_is_uri_block() {
     for b in 128..=255_u8 {
         assert!(is_uri_block([b; BLOCK_SIZE]), "b={b}");
     }
+
+    for pos in 0..BLOCK_SIZE {
+        for b in 0..=255_u8 {
+            let mut block = [b'a'; BLOCK_SIZE];
+            block[pos] = b;
+            let mask = match_uri_inv_mask_8_swar(block);
+            if utils::is_uri_token(b) {
+                assert_eq!(mask, 0, "valid b={b} at pos={pos}");
+            } else {
+                assert_ne!(mask, 0, "invalid b={b} at pos={pos}");
+                assert_eq!(first_byte_pos(mask), pos, "invalid b={b} at pos={pos}");
+            }
+        }
+    }
+
+    for pos in 0..BLOCK_SIZE - 1 {
+        for (valid, invalid) in [(b'!', b' '), (b'!', 0x00), (b'~', 0x7f)] {
+            let mut block = [b'a'; BLOCK_SIZE];
+            block[pos] = valid;
+            block[pos + 1] = invalid;
+            let mask = match_uri_inv_mask_8_swar(block);
+            assert_eq!(
+                first_byte_pos(mask),
+                pos + 1,
+                "pair ({valid:#x}, {invalid:#x}) at pos={pos}"
+            );
+        }
+    }
 }
 
+/// STATEMENT: `first_byte_pos` returns the lowest little-endian byte index
+/// whose bit 7 is set.
+///
+/// HOW:
+/// - Set `0x80` at each byte index `0..BLOCK_SIZE` (both alone and with higher
+///   lanes also set) in a little-endian word and assert `first_byte_pos`
+///   returns that index.
 #[test]
-fn test_offsetnz() {
-    let seq = [0_u8; BLOCK_SIZE];
+fn test_first_byte_pos() {
     for i in 0..BLOCK_SIZE {
-        let mut seq = seq;
-        seq[i] = 1;
-        let x = usize::from_ne_bytes(seq);
-        assert_eq!(offsetnz(x), i);
+        let mut seq = [0_u8; BLOCK_SIZE];
+        seq[i] = 0x80;
+        assert_eq!(first_byte_pos(usize::from_le_bytes(seq)), i);
+        for slot in &mut seq[i + 1..] {
+            *slot = 0x80;
+        }
+        assert_eq!(first_byte_pos(usize::from_le_bytes(seq)), i);
     }
 }
