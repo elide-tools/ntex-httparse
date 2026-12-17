@@ -695,6 +695,44 @@ Accept-Charset: Shift_JIS,utf-8;q=0.7,*;q=0.7\r\n\
 Keep-Alive: 115\r\n\
 Connection: keep-alive\r\n\
 Cookie: wp_ozh_wsa_visits=2; wp_ozh_wsa_visit_lasttime=xxxxxxxxxx; __utma=xxxxxxxxx.xxxxxxxxxx.xxxxxxxxxx.xxxxxxxxxx.xxxxxxxxxx.x\r\n\r\n",
+            b"Host: api.example.com\r\n\
+User-Agent: ntex-client/2.5.0\r\n\
+Accept: application/json\r\n\
+Content-Type: application/json; charset=utf-8\r\n\
+Content-Length: 256\r\n\
+X-Request-Id: 00000000-0000-4000-8000-000000000001\r\n\
+X-Correlation-Id: 00000000-0000-4000-8000-000000000002\r\n\
+traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n\
+Authorization: Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImV4YW1wbGUtc2lnbmluZy1rZXktMDEifQ.eyJpc3MiOiJodHRwczovL2F1dGguZXhhbXBsZS5jb20vdjIiLCJzdWIiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAwMDEiLCJhdWQiOiJodHRwczovL2FwaS5leGFtcGxlLmNvbSIsImV4cCI6MTg5MzQ1NjAwMCwibmJmIjoxNzA0MDY3MjAwLCJpYXQiOjE3MDQwNjcyMDAsImp0aSI6ImV4YW1wbGUtdG9rZW4taWQtMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAxIiwidGlkIjoiZXhhbXBsZS10ZW5hbnQtMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAyIiwic2NwIjoibWVzc2FnZXMucmVhZCBtZXNzYWdlcy53cml0ZSBzZXNzaW9ucy5tYW5hZ2UgbWV0cmljcy5yZWFkIiwicm9sZXMiOlsicHVibGlzaGVyIiwic3Vic2NyaWJlciIsInJlYWRlciJdLCJjbGllbnRfaWQiOiJleGFtcGxlLWNsaWVudC1hcHAtMDEifQ.DTJXfKHG6xA1Wn-kye4TOF2Cp8zxFjtgharP9Bk-Y4it0vccQWaLsNX6H0RpjrPY_SJHbJG22wAlSm-Uud4DKE1yl7zhBitQdZq_5AkuU3idwucMMVZ7oMXqDzRZfqPI7RI3XIGmy_AVOl-Eqc7zGD1ih6zR9htAZYqv1PkeQ2iNstf8IUZrkLXa_yRJbpO43QInTHGWu-AFKk90mb7jCC1Sd5zB5gswVXqfxOkOM1h9osfsETZbgKXK7xQ5XoOozfIXPGGGq9D1Gj9kia7T-B1CZ4yx1vsgRWqPtNn-I0htkrfcASZLcJW63wQpTnOYveIHLFF2m8DlCi9UeZ7D6A\r\n\
+Connection: keep-alive\r\n\r\n",
+            b"Host: portal.example.com\r\n\
+Sec-Ch-Ua-Platform: \"macOS\"\r\n\
+Sec-Ch-Ua-Full-Version-List: \"Chromium\";v=\"131.0.6778.109\", \"Not_A Brand\";v=\"24.0.0.0\"\r\n\
+Upgrade-Insecure-Requests: 1\r\n\
+X-Forwarded-For: 203.0.113.42, 198.51.100.17, 2001:db8:85a3::8a2e:370:7334\r\n\
+X-Forwarded-Proto: https\r\n\
+Access-Control-Request-Headers: authorization, content-type, x-correlation-id\r\n\
+Cookie: _sid=7c9e6679-7425-40de-944b-e07fc1f90ae7; _csrf=9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d; feature_flags=batch_hdrs,simd_v2,streaming_metrics\r\n\r\n",
+            b"Date: Thu, 17 Dec 2026 22:00:00 GMT\r\n\
+Strict-Transport-Security: max-age=63072000; includeSubDomains; preload\r\n\
+X-Content-Type-Options: nosniff\r\n\
+Access-Control-Allow-Origin: https://portal.example.com\r\n\
+Access-Control-Allow-Headers: Authorization, Content-Type, X-Request-Id, traceparent\r\n\
+Content-Security-Policy: default-src 'self'; script-src 'self' 'nonce-rAnd0mN0nc3Valu3' https://cdn.example.com; connect-src 'self' wss://mqtt.example.com https://api.example.com; frame-ancestors 'none'\r\n\
+Set-Cookie: _sid=7c9e6679-7425-40de-944b-e07fc1f90ae7; Path=/; HttpOnly; Secure; SameSite=Lax\r\n\
+Set-Cookie: region=usw2; Path=/; Secure; SameSite=Lax\r\n\r\n",
+            b"Host: broker.example.com\r\n\
+Upgrade: websocket\r\n\
+Connection: Upgrade\r\n\
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+Sec-WebSocket-Version: 13\r\n\
+Sec-WebSocket-Protocol: mqtt\r\n\
+Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n\r\n",
+            b"Host: files.example.com\r\n\
+Content-Disposition: attachment; filename=\"r\xc3\xa9sum\xc3\xa9-2026.pdf\"\r\n\
+X-Display-Name: \xc3\x89tienne M\xc3\xbcller (\xe6\x9d\xb1\xe4\xba\xac)\r\n\
+X-Proxy-Trace: edge-01\tnode-02\tregion=usw2\tlatency=1.4ms\r\n\
+Server-Timing: db;dur=5.3,\tapp;dur=12.4,\tcdn;desc=\"cache\thit\"\r\n\r\n",
             &obs_case,
         ];
 
@@ -702,7 +740,7 @@ Cookie: wp_ozh_wsa_visits=2; wp_ozh_wsa_visit_lasttime=xxxxxxxxxx; __utma=xxxxxx
             let (ref_hdrs, ref_len) = ref_parse_all(case).unwrap();
 
             // Full buffer with `parse_headers`
-            let mut out = [const { MaybeUninit::uninit() }; 32];
+            let mut out = [const { MaybeUninit::uninit() }; 64];
             let parsed = parse_headers(case, &mut out).unwrap();
             assert_eq!(parsed.status, HeadersStatus::Complete);
             assert_eq!(parsed.consumed, ref_len);
