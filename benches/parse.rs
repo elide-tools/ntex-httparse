@@ -1,7 +1,7 @@
-use std::{hint::black_box, time::Duration};
+use std::{hint::black_box, mem::MaybeUninit, time::Duration};
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
-use ntex_httparse::{Header, HeaderParsed, Request, Response, SlicePos};
+use ntex_httparse::{Header, HeaderParsed, HeadersStatus, Request, Response, SlicePos, State};
 
 const REQ_SHORT: &[u8] = b"\
 GET / HTTP/1.0\r\n\
@@ -274,12 +274,255 @@ fn many_requests(c: &mut Criterion) {
         });
 }
 
+const HEADERS_SHORT_ONLY: &[u8] = b"\
+Host: localhost\r\n\
+Connection: keep-alive\r\n\
+Accept: */*\r\n\r\n";
+
+fn req_batch(c: &mut Criterion) {
+    let mut g = c.benchmark_group("req_batch");
+
+    g.throughput(Throughput::Bytes(REQ.len() as u64))
+        .bench_function("req", |b| {
+            let mut msg = Request::default();
+            let mut out = [MaybeUninit::<Header>::uninit(); 32];
+            b.iter(|| {
+                let consumed = black_box(msg.parse(black_box(REQ)).unwrap().unwrap());
+                let parsed = black_box(
+                    ntex_httparse::parse_headers(black_box(&REQ[consumed..]), &mut out).unwrap(),
+                );
+                assert_eq!(parsed.status, HeadersStatus::Complete);
+                assert_eq!(consumed + parsed.consumed, REQ.len());
+            })
+        });
+
+    g.throughput(Throughput::Bytes(REQ_SHORT.len() as u64))
+        .bench_function("req_short", |b| {
+            let mut msg = Request::default();
+            let mut out = [MaybeUninit::<Header>::uninit(); 16];
+            b.iter(|| {
+                let consumed = black_box(msg.parse(black_box(REQ_SHORT)).unwrap().unwrap());
+                let parsed = black_box(
+                    ntex_httparse::parse_headers(black_box(&REQ_SHORT[consumed..]), &mut out)
+                        .unwrap(),
+                );
+                assert_eq!(parsed.status, HeadersStatus::Complete);
+                assert_eq!(consumed + parsed.consumed, REQ_SHORT.len());
+            })
+        });
+
+    g.throughput(Throughput::Bytes(RESP.len() as u64))
+        .bench_function("resp", |b| {
+            let mut msg = Response::default();
+            let mut out = [MaybeUninit::<Header>::uninit(); 32];
+            b.iter(|| {
+                let consumed = black_box(msg.parse(black_box(RESP)).unwrap().unwrap());
+                let parsed = black_box(
+                    ntex_httparse::parse_headers(black_box(&RESP[consumed..]), &mut out).unwrap(),
+                );
+                assert_eq!(parsed.status, HeadersStatus::Complete);
+                assert_eq!(consumed + parsed.consumed, RESP.len());
+            })
+        });
+
+    g.throughput(Throughput::Bytes(RESP_SHORT.len() as u64))
+        .bench_function("resp_short", |b| {
+            let mut msg = Response::default();
+            let mut out = [MaybeUninit::<Header>::uninit(); 16];
+            b.iter(|| {
+                let consumed = black_box(msg.parse(black_box(RESP_SHORT)).unwrap().unwrap());
+                let parsed = black_box(
+                    ntex_httparse::parse_headers(black_box(&RESP_SHORT[consumed..]), &mut out)
+                        .unwrap(),
+                );
+                assert_eq!(parsed.status, HeadersStatus::Complete);
+                assert_eq!(consumed + parsed.consumed, RESP_SHORT.len());
+            })
+        });
+}
+
+fn headers_block(c: &mut Criterion) {
+    fn bench_block(c: &mut Criterion, name: &str, input: &'static [u8]) {
+        c.benchmark_group("headers_block")
+            .throughput(Throughput::Bytes(input.len() as u64))
+            .bench_function(name, |b| {
+                let mut out = [MaybeUninit::<Header>::uninit(); 128];
+                b.iter(|| {
+                    let parsed = black_box(
+                        ntex_httparse::parse_headers(black_box(input), &mut out).unwrap(),
+                    );
+                    assert_eq!(parsed.status, HeadersStatus::Complete);
+                    assert_eq!(parsed.consumed, input.len());
+                })
+            });
+    }
+
+    let req_hdr_off = Request::default().parse(REQ).unwrap().unwrap();
+    let req_hdrs = &REQ[req_hdr_off..];
+    let req_short_hdr_off = Request::default().parse(REQ_SHORT).unwrap().unwrap();
+    let req_short_hdrs = &REQ_SHORT[req_short_hdr_off..];
+
+    bench_block(c, "req", req_hdrs);
+    bench_block(c, "req_short", req_short_hdrs);
+    bench_block(c, "short_only", HEADERS_SHORT_ONLY);
+
+    c.benchmark_group("headers_block")
+        .throughput(Throughput::Bytes(req_hdrs.len() as u64))
+        .bench_function("req_with_state", |b| {
+            let mut out = [MaybeUninit::<Header>::uninit(); 32];
+            b.iter(|| {
+                let mut hdr = empty_header();
+                let mut st = State::default();
+                let parsed = black_box(
+                    ntex_httparse::parse_headers_with_state(
+                        black_box(req_hdrs),
+                        &mut out,
+                        &mut hdr,
+                        &mut st,
+                    )
+                    .unwrap(),
+                );
+                assert_eq!(parsed.status, HeadersStatus::Complete);
+                assert_eq!(parsed.consumed, req_hdrs.len());
+            })
+        });
+
+    let split = req_hdrs.len() / 2;
+    c.benchmark_group("headers_block")
+        .throughput(Throughput::Bytes(req_hdrs.len() as u64))
+        .bench_function("req_with_state_partial", |b| {
+            let mut out = [MaybeUninit::<Header>::uninit(); 32];
+            b.iter(|| {
+                let mut hdr = empty_header();
+                let mut st = State::default();
+                let first = black_box(
+                    ntex_httparse::parse_headers_with_state(
+                        black_box(&req_hdrs[..split]),
+                        &mut out,
+                        &mut hdr,
+                        &mut st,
+                    )
+                    .unwrap(),
+                );
+                assert_eq!(first.status, HeadersStatus::Partial);
+                let first_consumed = first.consumed;
+                let rest = black_box(
+                    ntex_httparse::parse_headers_with_state(
+                        black_box(&req_hdrs[first_consumed..]),
+                        &mut out,
+                        &mut hdr,
+                        &mut st,
+                    )
+                    .unwrap(),
+                );
+                assert_eq!(rest.status, HeadersStatus::Complete);
+                assert_eq!(first_consumed + rest.consumed, req_hdrs.len());
+            })
+        });
+
+    const RN: &[u8] = b"\r\n";
+    const RNRN: &[u8] = b"\r\n\r\n";
+    const TINY_RN: &[u8] = b"a: b\r\n";
+    const XFOOBAR: &[u8] = b"X-Foobar";
+    let xfoobar_4k = XFOOBAR.repeat(4096 / XFOOBAR.len());
+
+    for n in [1usize, 8, 16, 32, 64, 256, 1024, 4096] {
+        let payload = [b"a: ", &xfoobar_4k[..n], RNRN].concat().leak();
+        bench_block(c, &format!("value_{n:04}b"), payload);
+    }
+
+    for n in [8usize, 16, 32, 64, 256] {
+        let payload = [&xfoobar_4k[..n], b": b", RNRN].concat().leak();
+        bench_block(c, &format!("name_{n:04}b"), payload);
+    }
+
+    for n in [8usize, 16, 32, 64, 128] {
+        let payload = [TINY_RN.repeat(n), RN.into()].concat().leak();
+        bench_block(c, &format!("count_{n:03}"), payload);
+    }
+}
+
+fn req_line(c: &mut Criterion) {
+    fn bench_line(c: &mut Criterion, name: &str, input: &'static [u8]) {
+        let line_len = Request::default().parse(input).unwrap().unwrap();
+        c.benchmark_group("req_line")
+            .throughput(Throughput::Bytes(line_len as u64))
+            .bench_function(name, |b| {
+                let mut msg = Request::default();
+                b.iter(|| {
+                    let consumed = black_box(msg.parse(black_box(input)).unwrap().unwrap());
+                    assert_eq!(consumed, line_len);
+                })
+            });
+    }
+
+    // Full request buffers (>= 64B) so Request::parse sees realistic remaining
+    // slice lengths even for short URIs.
+    const ROOT: &[u8] = b"\
+GET / HTTP/1.1\r\n\
+Host: example.com\r\n\
+User-Agent: bench/1.0\r\n\
+Accept: */*\r\n\
+Connection: keep-alive\r\n\r\n";
+
+    const SHORT_PATH: &[u8] = b"\
+GET /plaintext HTTP/1.1\r\n\
+Host: example.com\r\n\
+User-Agent: bench/1.0\r\n\
+Accept: */*\r\n\
+Connection: keep-alive\r\n\r\n";
+
+    const SHORT_QUERY: &[u8] = b"\
+GET /api/v1/items?limit=20 HTTP/1.1\r\n\
+Host: example.com\r\n\
+User-Agent: bench/1.0\r\n\
+Accept: */*\r\n\
+Connection: keep-alive\r\n\r\n";
+
+    const POST_SHORT: &[u8] = b"\
+POST /api/events HTTP/1.1\r\n\
+Host: example.com\r\n\
+Content-Type: application/json\r\n\
+Content-Length: 42\r\n\r\n";
+
+    bench_line(c, "root", ROOT);
+    bench_line(c, "short_path", SHORT_PATH);
+    bench_line(c, "short_query", SHORT_QUERY);
+    bench_line(c, "post_short", POST_SHORT);
+    bench_line(c, "long_path", REQ);
+}
+
+fn chunk_size(c: &mut Criterion) {
+    fn bench_chunk(c: &mut Criterion, name: &str, input: &'static [u8]) {
+        let (consumed, expected_size) = ntex_httparse::parse_chunk_size(input).unwrap().unwrap();
+        c.benchmark_group("chunk_size")
+            .throughput(Throughput::Bytes(consumed as u64))
+            .bench_function(name, |b| {
+                b.iter(|| {
+                    let res = black_box(
+                        ntex_httparse::parse_chunk_size(black_box(input))
+                            .unwrap()
+                            .unwrap(),
+                    );
+                    assert_eq!(res, (consumed, expected_size));
+                })
+            });
+    }
+
+    bench_chunk(c, "zero_eof", b"0\r\n\r\n");
+    bench_chunk(c, "small_1", b"4\r\nRust\r\n");
+    bench_chunk(c, "medium_4", b"1a3f\r\npayload");
+    bench_chunk(c, "large_8", b"deadbeef\r\npayload");
+    bench_chunk(c, "max_16", b"ffffffffffffffff\r\n");
+    bench_chunk(c, "with_ext", b"1a3f;ext=val;foo=\"bar\"\r\npayload");
+}
+
 const WARMUP: Duration = Duration::from_millis(100);
 const MTIME: Duration = Duration::from_millis(100);
 const SAMPLES: usize = 200;
 criterion_group! {
     name = benches;
     config = Criterion::default().sample_size(SAMPLES).warm_up_time(WARMUP).measurement_time(MTIME);
-    targets = req, req_short, resp, resp_short, uri, header, reason, version, method, many_requests
+    targets = req, req_short, resp, resp_short, req_batch, headers_block, req_line, chunk_size, uri, header, reason, version, method, many_requests
 }
 criterion_main!(benches);
