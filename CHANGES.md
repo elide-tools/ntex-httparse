@@ -10,8 +10,8 @@
 
 * Lower x86 16-byte SIMD scanners from SSE4.2 to SSE2 (SSSE3 for vectorized
   header names), enabling SSE2 in `no_std` x86_64 builds, keeping runtime AVX2
-  dispatch active on `x86-64-v2` / `+sse4.2` `std` builds, and using SSE2 for
-  16–31 byte header-value tails on AVX2 CPUs
+  dispatch active on `x86-64-v2` / `+sse4.2` `std` builds, and using 16-byte
+  SSE2 steps for 16–31 byte URI and header-value inputs on AVX2 CPUs
 
 * Fix subtraction underflow panic and incomplete `Header`/`State` validation in
   `Header::parse_with_state` and `parse_headers_with_state` on crafted `State`

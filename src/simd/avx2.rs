@@ -254,6 +254,36 @@ pub(crate) unsafe fn match_uri_long(src: &[u8]) -> usize {
         }
         return len;
     }
+    if len >= 16 {
+        let ptr = src.as_ptr();
+        let end = len - 16;
+        // %x21-%x7e %x80-%xff
+        let del = _mm_set1_epi8(0x7f);
+        let low = _mm_set1_epi8(0x21);
+
+        let dat = _mm_loadu_si128(ptr as *const _);
+        let ge_low = _mm_cmpeq_epi8(_mm_max_epu8(dat, low), dat);
+        let is_del = _mm_cmpeq_epi8(dat, del);
+        let bit = _mm_andnot_si128(is_del, ge_low);
+        let mask = _mm_movemask_epi8(bit) as u16;
+        if mask != u16::MAX {
+            return mask.trailing_ones() as usize;
+        }
+        if len > 16 {
+            if !super::is_uri_byte(*ptr.add(16)) {
+                return 16;
+            }
+            let dat = _mm_loadu_si128(ptr.add(end) as *const _);
+            let ge_low = _mm_cmpeq_epi8(_mm_max_epu8(dat, low), dat);
+            let is_del = _mm_cmpeq_epi8(dat, del);
+            let bit = _mm_andnot_si128(is_del, ge_low);
+            let mask = _mm_movemask_epi8(bit) as u16;
+            if mask != u16::MAX {
+                return end + mask.trailing_ones() as usize;
+            }
+        }
+        return len;
+    }
     super::swar::match_uri_slice(src)
 }
 
@@ -351,7 +381,74 @@ pub(crate) unsafe fn match_uri_ascii_long(
         return len;
     }
 
+    if len >= 16 {
+        return match_uri_ascii_16(src, base_pos, query);
+    }
+
     super::swar::match_uri_ascii_slice(src, base_pos, query)
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn match_uri_ascii_16(src: &[u8], base_pos: usize, query: &mut Option<usize>) -> usize {
+    let len = src.len();
+    let ptr = src.as_ptr();
+    let end = len - 16;
+    // Shift valid %x21-%x7e to signed -128..=-35 (`0x80..=0xDD`); every
+    // invalid byte maps to -34..=+127 (`> -35`).
+    let shift = _mm_set1_epi8(0x5f);
+    let limit = _mm_set1_epi8(-35);
+
+    if query.is_none() {
+        let q_bound = _mm_set1_epi8(b'?'.cast_signed());
+        let dat = _mm_loadu_si128(ptr as *const _);
+        let invalid = _mm_cmpgt_epi8(_mm_add_epi8(dat, shift), limit);
+        let q = _mm_cmpeq_epi8(dat, q_bound);
+        let stop = _mm_movemask_epi8(_mm_or_si128(invalid, q)) as u32;
+        if stop == 0 {
+            if len > 16 {
+                if !super::is_uri_ascii_byte(*ptr.add(16)) {
+                    return 16;
+                }
+                let dat = _mm_loadu_si128(ptr.add(end) as *const _);
+                let invalid = _mm_cmpgt_epi8(_mm_add_epi8(dat, shift), limit);
+                let q = _mm_cmpeq_epi8(dat, q_bound);
+                let stop = _mm_movemask_epi8(_mm_or_si128(invalid, q)) as u32;
+                if stop != 0 {
+                    let qmask = _mm_movemask_epi8(q) as u32;
+                    if let Some(n) = super::handle_uri_ascii_stop(base_pos, query, end, stop, qmask)
+                    {
+                        return n;
+                    }
+                }
+            }
+            return len;
+        }
+        let qmask = _mm_movemask_epi8(q) as u32;
+        if let Some(n) = super::handle_uri_ascii_stop(base_pos, query, 0, stop, qmask) {
+            return n;
+        }
+    } else {
+        let dat = _mm_loadu_si128(ptr as *const _);
+        let invalid = _mm_cmpgt_epi8(_mm_add_epi8(dat, shift), limit);
+        let inv = _mm_movemask_epi8(invalid) as u32;
+        if inv != 0 {
+            return inv.trailing_zeros() as usize;
+        }
+    }
+
+    if len > 16 {
+        if !super::is_uri_ascii_byte(*ptr.add(16)) {
+            return 16;
+        }
+        let dat = _mm_loadu_si128(ptr.add(end) as *const _);
+        let invalid = _mm_cmpgt_epi8(_mm_add_epi8(dat, shift), limit);
+        let inv = _mm_movemask_epi8(invalid) as u32;
+        if inv != 0 {
+            return end + inv.trailing_zeros() as usize;
+        }
+    }
+    len
 }
 
 #[cfg(test)]
@@ -379,12 +476,13 @@ pub unsafe fn match_header_value_vectored(bytes: &mut Bytes) {
     bytes.advance(match_header_value_long(bytes.as_ref()));
 }
 
-/// STATEMENT: The AVX2 URI scanner accepts exactly `URI_MAP` and stops at the
-/// right offset across multi-block buffers.
+/// STATEMENT: The AVX2 URI scanner accepts exactly `URI_MAP` across 32-byte,
+/// 16-byte, and multi-block buffers.
 ///
 /// HOW:
-/// - When AVX2 is supported, verify every byte `0..=255` at offset 26 of a
-///   32-byte buffer and check stop offsets across a 100-byte buffer.
+/// - When AVX2 is supported, verify every byte `0..=255` on both a 32-byte
+///   buffer and a 20-byte buffer (hitting the 16-byte step), and check stop
+///   offsets across a 100-byte buffer.
 #[test]
 fn avx2_code_matches_uri_chars_table() {
     if !is_x86_feature_detected!("avx2") {
@@ -401,17 +499,23 @@ fn avx2_code_matches_uri_chars_table() {
                 allowed,
                 "byte_is_allowed({b:?}) should be {allowed:?}"
             );
+            assert_eq!(
+                byte_is_allowed_16(b as u8, match_uri_vectored),
+                allowed,
+                "byte_is_allowed_16({b:?}) should be {allowed:?}"
+            );
         }
         check_multiblock(match_uri_vectored, b' ');
     }
 }
 
 /// STATEMENT: The AVX2 header-value scanner accepts exactly `HEADER_VALUE_MAP`
-/// and stops at the right offset across multi-block buffers.
+/// across 32-byte, 16-byte, and multi-block buffers.
 ///
 /// HOW:
-/// - When AVX2 is supported, verify every byte `0..=255` at offset 26 of a
-///   32-byte buffer and check stop offsets across a 100-byte buffer.
+/// - When AVX2 is supported, verify every byte `0..=255` on both a 32-byte
+///   buffer and a 20-byte buffer (hitting the 16-byte step), and check stop
+///   offsets across a 100-byte buffer.
 #[test]
 fn avx2_code_matches_header_value_chars_table() {
     if !is_x86_feature_detected!("avx2") {
@@ -427,6 +531,11 @@ fn avx2_code_matches_header_value_chars_table() {
                 byte_is_allowed(b as u8, match_header_value_vectored),
                 allowed,
                 "byte_is_allowed({b:?}) should be {allowed:?}"
+            );
+            assert_eq!(
+                byte_is_allowed_16(b as u8, match_header_value_vectored),
+                allowed,
+                "byte_is_allowed_16({b:?}) should be {allowed:?}"
             );
         }
         check_multiblock(match_header_value_vectored, b'\r');

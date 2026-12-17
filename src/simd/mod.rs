@@ -216,7 +216,7 @@ mod avx2_compile_time {
     #[inline(always)]
     pub fn match_uri_vectored(b: &mut crate::iter::Bytes<'_, '_>) {
         let src = b.as_ref();
-        let n = if src.len() >= 32 {
+        let n = if src.len() >= 16 {
             // SAFETY: `avx2` target feature is enabled at compile time.
             unsafe { super::avx2::match_uri_long(src) }
         } else {
@@ -228,7 +228,7 @@ mod avx2_compile_time {
     #[inline(always)]
     pub fn match_uri_ascii_vectored(b: &mut crate::iter::Bytes<'_, '_>, query: &mut Option<usize>) {
         let src = b.as_ref();
-        let n = if src.len() >= 32 {
+        let n = if src.len() >= 16 {
             // SAFETY: `avx2` target feature is enabled at compile time.
             unsafe { super::avx2::match_uri_ascii_long(src, b.cursor(), query) }
         } else {
@@ -318,7 +318,7 @@ mod tests {
         }
 
         // `?` before/after a stop byte, duplicate `?`, and pre-set `query`.
-        for len in [8, 16, 32, 40, 70] {
+        for len in [8, 16, 17, 24, 31, 32, 40, 70] {
             for stop_pos in [0, 1, 7, 8, 15, 16, 31, 32, len - 2, len - 1]
                 .into_iter()
                 .filter(|&p| p < len)

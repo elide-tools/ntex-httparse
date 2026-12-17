@@ -68,8 +68,8 @@ pub fn match_uri_vectored(bytes: &mut Bytes) {
         // SAFETY: calls are guarded by a feature check.
         unsafe {
             match get_runtime_feature() {
-                AVX2 if src.len() >= 32 => avx2::match_uri_long(src),
-                AVX2 | SSSE3 | SSE2 => sse2::match_uri_long(src),
+                AVX2 => avx2::match_uri_long(src),
+                SSSE3 | SSE2 => sse2::match_uri_long(src),
                 _ => super::swar::match_uri_slice(src),
             }
         }
@@ -87,8 +87,8 @@ pub fn match_uri_ascii_vectored(bytes: &mut Bytes, query: &mut Option<usize>) {
         // SAFETY: calls are guarded by a feature check.
         unsafe {
             match get_runtime_feature() {
-                AVX2 if src.len() >= 32 => avx2::match_uri_ascii_long(src, base_pos, query),
-                AVX2 | SSSE3 | SSE2 => sse2::match_uri_ascii_long(src, base_pos, query),
+                AVX2 => avx2::match_uri_ascii_long(src, base_pos, query),
+                SSSE3 | SSE2 => sse2::match_uri_ascii_long(src, base_pos, query),
                 _ => super::swar::match_uri_ascii_slice(src, base_pos, query),
             }
         }
@@ -112,8 +112,8 @@ unsafe fn match_header_value_runtime_long(src: &[u8]) -> usize {
     // SAFETY: calls are guarded by a runtime feature check.
     unsafe {
         match get_runtime_feature() {
-            AVX2 if src.len() >= 32 => avx2::match_header_value_long(src),
-            AVX2 | SSSE3 | SSE2 if src.len() >= 16 => sse2::match_header_value_long(src),
+            AVX2 if src.len() >= 16 => avx2::match_header_value_long(src),
+            SSSE3 | SSE2 if src.len() >= 16 => sse2::match_header_value_long(src),
             _ => super::swar::match_header_value_swar_long(src),
         }
     }
