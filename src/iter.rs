@@ -38,12 +38,8 @@ impl<'a, 'b> Bytes<'a, 'b> {
     }
 
     #[inline]
-    pub(crate) fn peek_behind(&self, n: usize) -> Option<u8> {
-        if n > self.st.cursor {
-            None
-        } else {
-            self.slice.get(self.st.cursor - n).copied()
-        }
+    pub(crate) fn slice(&self) -> &'a [u8] {
+        self.slice
     }
 
     #[inline]

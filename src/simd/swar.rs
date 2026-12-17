@@ -9,7 +9,9 @@ use crate::{Bytes, Error, State, utils};
 #[allow(dead_code)]
 pub(crate) struct SwarHeaderMatcher;
 
-impl HeaderMatcher for SwarHeaderMatcher {
+// SAFETY: `match_header_name_slice`, `match_header_value_slice`, and
+// `match_header_value_x86_prefix` never return more than `src.len()`.
+unsafe impl HeaderMatcher for SwarHeaderMatcher {
     #[inline(always)]
     unsafe fn new() -> Self {
         Self

@@ -1,6 +1,10 @@
 # Changes
 
-## [2.5.0] - 2026-12-17
+## [2.5.0] - 2026-12-17 (Unreleased)
+
+* Fix subtraction underflow panic and incomplete `Header`/`State` validation in
+  `Header::parse_with_state` and `parse_headers_with_state` on crafted `State`
+  inputs
 
 * Add `parse_headers` and `parse_headers_with_state` (with `ParsedHeaders` and
   `HeadersStatus`) to parse a block of HTTP headers in one call, keeping

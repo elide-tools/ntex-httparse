@@ -97,7 +97,9 @@ unsafe fn match_header_value_runtime_long(src: &[u8]) -> usize {
 
 struct RuntimeHeaderMatcher;
 
-impl HeaderMatcher for RuntimeHeaderMatcher {
+// SAFETY: `match_header_name_slice` and `match_header_value_x86_prefix` (with
+// `match_header_value_runtime_long`) never return more than `src.len()`.
+unsafe impl HeaderMatcher for RuntimeHeaderMatcher {
     #[inline(always)]
     unsafe fn new() -> Self {
         Self

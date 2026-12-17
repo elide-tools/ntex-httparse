@@ -23,7 +23,9 @@ impl NeonHeaderMatcher {
     }
 }
 
-impl HeaderMatcher for NeonHeaderMatcher {
+// SAFETY: `match_header_name_slice`, the 32-byte NEON loop, and the SWAR tail
+// never return more than `src.len()`.
+unsafe impl HeaderMatcher for NeonHeaderMatcher {
     #[inline(always)]
     unsafe fn new() -> Self {
         Self {

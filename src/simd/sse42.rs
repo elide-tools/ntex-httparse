@@ -43,7 +43,9 @@ pub(crate) unsafe fn match_header_value_long(src: &[u8]) -> usize {
 #[allow(dead_code)]
 pub(crate) struct Sse42HeaderMatcher;
 
-impl HeaderMatcher for Sse42HeaderMatcher {
+// SAFETY: `match_header_name_slice` and `match_header_value_x86_prefix` (with
+// `match_header_value_long`) never return more than `src.len()`.
+unsafe impl HeaderMatcher for Sse42HeaderMatcher {
     #[inline(always)]
     unsafe fn new() -> Self {
         Self
