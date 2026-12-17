@@ -88,6 +88,16 @@ mod sse42_compile_time {
     pub fn match_header_value_vectored(b: &mut crate::iter::Bytes<'_, '_>) {
         unsafe { super::sse42::match_header_value_vectored(b) }
     }
+
+    #[inline(always)]
+    pub(crate) fn parse_headers_block<'h>(
+        src: &[u8],
+        out: &'h mut [core::mem::MaybeUninit<crate::Header>],
+        hdr: &mut crate::Header,
+        st: &mut crate::State,
+    ) -> core::result::Result<crate::ParsedHeaders<'h>, crate::Error> {
+        unsafe { super::sse42::parse_headers_block(src, out, hdr, st) }
+    }
 }
 
 #[cfg(all(
@@ -124,6 +134,16 @@ mod avx2_compile_time {
     #[inline(always)]
     pub fn match_header_value_vectored(b: &mut crate::iter::Bytes<'_, '_>) {
         unsafe { super::avx2::match_header_value_vectored(b) }
+    }
+
+    #[inline(always)]
+    pub(crate) fn parse_headers_block<'h>(
+        src: &[u8],
+        out: &'h mut [core::mem::MaybeUninit<crate::Header>],
+        hdr: &mut crate::Header,
+        st: &mut crate::State,
+    ) -> core::result::Result<crate::ParsedHeaders<'h>, crate::Error> {
+        unsafe { super::avx2::parse_headers_block(src, out, hdr, st) }
     }
 }
 

@@ -1,6 +1,11 @@
+use core::mem::MaybeUninit;
+use core::result;
+
 use super::avx2;
 use super::sse42;
+use crate::headers::{Header, HeaderMatcher, ParsedHeaders, parse_headers_with_matcher};
 use crate::iter::Bytes;
+use crate::{Error, State};
 use std::sync::atomic::{AtomicU8, Ordering};
 
 const AVX2: u8 = 1;
@@ -76,4 +81,47 @@ pub fn match_header_value_vectored(bytes: &mut Bytes) {
             _ => super::swar::match_header_value_vectored(bytes),
         }
     }
+}
+
+#[inline(never)]
+unsafe fn match_header_value_runtime_long(src: &[u8]) -> usize {
+    // SAFETY: calls are guarded by a runtime feature check.
+    unsafe {
+        match get_runtime_feature() {
+            AVX2 if src.len() >= 32 => avx2::match_header_value_long(src),
+            SSE42 if src.len() >= 16 => sse42::match_header_value_long(src),
+            _ => super::swar::match_header_value_swar_long(src),
+        }
+    }
+}
+
+struct RuntimeHeaderMatcher;
+
+impl HeaderMatcher for RuntimeHeaderMatcher {
+    #[inline(always)]
+    unsafe fn new() -> Self {
+        Self
+    }
+
+    #[inline(always)]
+    unsafe fn match_name(&self, src: &[u8]) -> usize {
+        super::swar::match_header_name_slice(src)
+    }
+
+    #[inline(always)]
+    unsafe fn match_value(&self, src: &[u8]) -> usize {
+        super::swar::match_header_value_x86_prefix(src, match_header_value_runtime_long)
+    }
+}
+
+#[inline]
+pub(crate) fn parse_headers_block<'h>(
+    src: &[u8],
+    out: &'h mut [MaybeUninit<Header>],
+    hdr: &mut Header,
+    st: &mut State,
+) -> result::Result<ParsedHeaders<'h>, Error> {
+    // SAFETY: SIMD instructions are only entered inside `match_header_value_runtime_long`
+    // after `get_runtime_feature()` checks CPU support.
+    unsafe { parse_headers_with_matcher::<RuntimeHeaderMatcher>(src, out, hdr, st) }
 }

@@ -22,6 +22,8 @@
 //!   returns the position right after it.
 //! * [`Header::parse`] parses one header at a time, until it returns
 //!   [`HeaderParsed::Eof`] for the empty line ending the header section.
+//!   [`parse_headers`] and [`parse_headers_with_state`] parse a block of
+//!   headers in one call into a `[MaybeUninit<Header>]` slice.
 //! * [`parse_chunk_size`] parses the size line of a chunked body.
 //!
 //! Incomplete input is not an error, the parsers return
@@ -86,7 +88,9 @@ mod simd;
 mod utils;
 mod version;
 
-pub use crate::headers::{Header, HeaderParsed};
+pub use crate::headers::{
+    Header, HeaderParsed, HeadersStatus, ParsedHeaders, parse_headers, parse_headers_with_state,
+};
 pub use crate::version::parse_version;
 
 use crate::iter::Bytes;

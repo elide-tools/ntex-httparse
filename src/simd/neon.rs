@@ -1,6 +1,94 @@
 use core::arch::aarch64::*;
+use core::mem::MaybeUninit;
+use core::result;
 
+use crate::headers::{Header, HeaderMatcher, ParsedHeaders, parse_headers_with_matcher};
 use crate::iter::Bytes;
+use crate::{Error, State};
+
+pub(crate) struct NeonHeaderMatcher {
+    low: uint8x16_t,
+    tab: uint8x16_t,
+    del: uint8x16_t,
+}
+
+impl NeonHeaderMatcher {
+    #[inline(always)]
+    unsafe fn invalid_value_mask(&self, input: uint8x16_t) -> uint8x16_t {
+        // Invalid header value bytes: (b < 0x20 && b != 0x09) || b == 0x7F.
+        let low = vcltq_u8(input, self.low);
+        let tab = vceqq_u8(input, self.tab);
+        let del = vceqq_u8(input, self.del);
+        vorrq_u8(vbicq_u8(low, tab), del)
+    }
+}
+
+impl HeaderMatcher for NeonHeaderMatcher {
+    #[inline(always)]
+    unsafe fn new() -> Self {
+        Self {
+            low: vdupq_n_u8(0x20),
+            tab: vdupq_n_u8(0x09),
+            del: vdupq_n_u8(0x7F),
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn match_name(&self, src: &[u8]) -> usize {
+        // Header names are almost always short (< 24 bytes), where NEON's
+        // SIMD-to-GPR mask extraction latency dominates. Staying in GPRs avoids
+        // the cross-domain stall on every header line.
+        super::swar::match_header_name_slice(src)
+    }
+
+    #[inline(always)]
+    unsafe fn match_value(&self, src: &[u8]) -> usize {
+        let len = src.len();
+        let ptr = src.as_ptr();
+
+        // Short values finish in GPR SWAR without paying NEON's SIMD-to-GPR
+        // latency; only long values (32+ bytes remaining after the prefix) enter
+        // the 32-byte unrolled NEON scan.
+        const SWAR_PREFIX: usize = 32;
+        if len < SWAR_PREFIX + 32 {
+            return super::swar::match_header_value_slice(src);
+        }
+        let prefix =
+            super::swar::match_header_value_slice(core::slice::from_raw_parts(ptr, SWAR_PREFIX));
+        if prefix < SWAR_PREFIX {
+            return prefix;
+        }
+
+        let mut pos = SWAR_PREFIX;
+        while pos + 32 <= len {
+            let inv0 = self.invalid_value_mask(vld1q_u8(ptr.add(pos)));
+            let inv1 = self.invalid_value_mask(vld1q_u8(ptr.add(pos + 16)));
+            if nibble_mask(vorrq_u8(inv0, inv1)) != 0 {
+                let m0 = nibble_mask(inv0);
+                if m0 != 0 {
+                    return pos + first_nibble_pos(m0);
+                }
+                return pos + 16 + first_nibble_pos(nibble_mask(inv1));
+            }
+            pos += 32;
+        }
+        pos + super::swar::match_header_value_slice(core::slice::from_raw_parts(
+            ptr.add(pos),
+            len - pos,
+        ))
+    }
+}
+
+#[inline]
+pub(crate) fn parse_headers_block<'h>(
+    src: &[u8],
+    out: &'h mut [MaybeUninit<Header>],
+    hdr: &mut Header,
+    st: &mut State,
+) -> result::Result<ParsedHeaders<'h>, Error> {
+    // SAFETY: module is compiled only on aarch64 with neon target_feature.
+    unsafe { parse_headers_with_matcher::<NeonHeaderMatcher>(src, out, hdr, st) }
+}
 
 #[inline]
 pub fn match_header_name_vectored(bytes: &mut Bytes) {

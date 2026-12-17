@@ -1,6 +1,203 @@
 /// SWAR: SIMD Within A Register
 /// SIMD validator backend that validates register-sized chunks of data at a time.
-use crate::{Bytes, utils};
+use core::mem::MaybeUninit;
+use core::result;
+
+use crate::headers::{Header, HeaderMatcher, ParsedHeaders, parse_headers_with_matcher};
+use crate::{Bytes, Error, State, utils};
+
+#[allow(dead_code)]
+pub(crate) struct SwarHeaderMatcher;
+
+impl HeaderMatcher for SwarHeaderMatcher {
+    #[inline(always)]
+    unsafe fn new() -> Self {
+        Self
+    }
+
+    #[inline(always)]
+    unsafe fn match_name(&self, src: &[u8]) -> usize {
+        match_header_name_slice(src)
+    }
+
+    #[inline(always)]
+    unsafe fn match_value(&self, src: &[u8]) -> usize {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            match_header_value_x86_prefix(src, match_header_value_swar_long)
+        }
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        {
+            match_header_value_slice(src)
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn parse_headers_block<'h>(
+    src: &[u8],
+    out: &'h mut [MaybeUninit<Header>],
+    hdr: &mut Header,
+    st: &mut State,
+) -> result::Result<ParsedHeaders<'h>, Error> {
+    // SAFETY: SWAR requires no CPU target features.
+    unsafe { parse_headers_with_matcher::<SwarHeaderMatcher>(src, out, hdr, st) }
+}
+
+/// Returns the number of leading header-name token bytes in `src` using
+/// unrolled block loads with zero bounds checks.
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) fn match_header_name_slice(src: &[u8]) -> usize {
+    let len = src.len();
+    let ptr = src.as_ptr();
+    let mut pos = 0usize;
+
+    while pos + BLOCK_SIZE <= len {
+        // SAFETY: `pos + BLOCK_SIZE <= len`.
+        let block = unsafe { ptr.add(pos).cast::<ByteBlock>().read_unaligned() };
+        let n = match_block(utils::is_header_name_token, block);
+        pos += n;
+        if n != BLOCK_SIZE {
+            return pos;
+        }
+    }
+    while pos < len {
+        // SAFETY: `pos < len`.
+        if !utils::is_header_name_token(unsafe { *ptr.add(pos) }) {
+            return pos;
+        }
+        pos += 1;
+    }
+    pos
+}
+
+/// Returns the non-zero byte-lane mask of invalid (or HTAB) bytes in one
+/// `BLOCK_SIZE` word at `ptr`.
+#[inline(always)]
+unsafe fn header_value_word_mask(ptr: *const u8) -> usize {
+    const BM: usize = uniform_block(0x20);
+    const ONE: usize = uniform_block(0x01);
+    const DEL: usize = uniform_block(0x7f);
+    const M128: usize = uniform_block(0x80);
+
+    let raw = ptr.cast::<ByteBlock>().read_unaligned();
+    let x = usize::from_le_bytes(raw);
+    let lt = x.wrapping_sub(BM) & !x;
+    let xor_del = x ^ DEL;
+    let eq_del = xor_del.wrapping_sub(ONE) & !xor_del;
+    (lt | eq_del) & M128
+}
+
+/// Returns the number of leading header-value token bytes in `src` using
+/// word-sized SWAR checks and `trailing_zeros` bit scanning.
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) fn match_header_value_slice(src: &[u8]) -> usize {
+    let len = src.len();
+    let ptr = src.as_ptr();
+    let mut pos = 0usize;
+
+    'outer: loop {
+        while pos + BLOCK_SIZE <= len {
+            // SAFETY: `pos + BLOCK_SIZE <= len`.
+            let mask = unsafe { header_value_word_mask(ptr.add(pos)) };
+            if mask == 0 {
+                pos += BLOCK_SIZE;
+                continue;
+            }
+            pos += first_byte_pos(mask);
+            // `x < 0x20` also triggers on HTAB (`0x09`), which is valid in header values.
+            // SAFETY: `pos < len` because `first_byte_pos(mask) < BLOCK_SIZE`.
+            if unsafe { *ptr.add(pos) } == b'\t' {
+                pos += 1;
+                continue 'outer;
+            }
+            return pos;
+        }
+        while pos < len {
+            // SAFETY: `pos < len`.
+            if !utils::is_header_value_token(unsafe { *ptr.add(pos) }) {
+                return pos;
+            }
+            pos += 1;
+        }
+        return pos;
+    }
+}
+
+/// Out-of-line SWAR scanner for long header values on x86/x86-64.
+/// Keeping the 8-byte loop in its own frame lets LLVM hoist all four 64-bit
+/// SWAR constants and `src.as_ptr()` into registers instead of reloading them
+/// on every iteration.
+#[allow(dead_code)]
+#[inline(never)]
+pub(crate) fn match_header_value_swar_long(src: &[u8]) -> usize {
+    match_header_value_slice(src)
+}
+
+/// Fast inline prefix (up to two `BLOCK_SIZE` words) for x86/x86-64 header
+/// values, handing longer values to an out-of-line scanner (`long`: AVX2,
+/// SSE4.2, or hoisted-constant SWAR). Short requests never execute SIMD
+/// setup, `vzeroupper`, or runtime feature checks.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) unsafe fn match_header_value_x86_prefix(
+    src: &[u8],
+    long: unsafe fn(&[u8]) -> usize,
+) -> usize {
+    let len = src.len();
+    let ptr = src.as_ptr();
+    let mut pos = 0usize;
+
+    if len >= BLOCK_SIZE {
+        // SAFETY: `BLOCK_SIZE <= len`.
+        let mask = header_value_word_mask(ptr);
+        if mask != 0 {
+            let p = first_byte_pos(mask);
+            // SAFETY: `p < BLOCK_SIZE <= len`.
+            if *ptr.add(p) == b'\t' {
+                return p + 1 + long(&src[p + 1..]);
+            }
+            return p;
+        }
+        pos = BLOCK_SIZE;
+        if pos + BLOCK_SIZE <= len {
+            // SAFETY: `pos + BLOCK_SIZE <= len`.
+            let mask = header_value_word_mask(ptr.add(pos));
+            if mask != 0 {
+                let p = pos + first_byte_pos(mask);
+                // SAFETY: `p < pos + BLOCK_SIZE <= len`.
+                if *ptr.add(p) == b'\t' {
+                    return p + 1 + long(&src[p + 1..]);
+                }
+                return p;
+            }
+            pos += BLOCK_SIZE;
+            if pos < len {
+                // Catch exact-16-byte values (e.g. `application/json\r\n`) before
+                // paying an out-of-line call / SIMD transition.
+                if !utils::is_header_value_token(*ptr.add(pos)) {
+                    return pos;
+                }
+                if pos + BLOCK_SIZE <= len {
+                    return pos + long(&src[pos..]);
+                }
+                pos += 1;
+            }
+        }
+    }
+    while pos < len {
+        // SAFETY: `pos < len`.
+        if !utils::is_header_value_token(*ptr.add(pos)) {
+            return pos;
+        }
+        pos += 1;
+    }
+    pos
+}
 
 // Adapt block-size to match native register size, i.e: 32bit => 4, 64bit => 8
 const BLOCK_SIZE: usize = core::mem::size_of::<usize>();

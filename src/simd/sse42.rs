@@ -1,4 +1,76 @@
+#[cfg(target_arch = "x86")]
+use core::arch::x86::*;
+#[cfg(target_arch = "x86_64")]
+use core::arch::x86_64::*;
+use core::mem::MaybeUninit;
+use core::result;
+
+use crate::headers::{Header, HeaderMatcher, ParsedHeaders, parse_headers_with_matcher};
 use crate::iter::Bytes;
+use crate::{Error, State};
+
+/// Out-of-line 16-byte SSE4.2 header-value scanner for values past the inline
+/// SWAR prefix. Keeps `pos += 16` independent of `tzcnt` on the loop edge and
+/// finishes the `< 16` byte tail with inline SWAR in a clean register frame.
+#[inline(never)]
+#[target_feature(enable = "sse4.2")]
+pub(crate) unsafe fn match_header_value_long(src: &[u8]) -> usize {
+    let low = _mm_set1_epi8(0x20);
+    let tab = _mm_set1_epi8(0x09);
+    let del = _mm_set1_epi8(0x7f);
+
+    let len = src.len();
+    let ptr = src.as_ptr();
+    let mut pos = 0usize;
+    while pos + 16 <= len {
+        let dat = _mm_lddqu_si128(ptr.add(pos) as *const _);
+        let ge_low = _mm_cmpeq_epi8(_mm_max_epu8(dat, low), dat);
+        let is_tab = _mm_cmpeq_epi8(dat, tab);
+        let is_del = _mm_cmpeq_epi8(dat, del);
+        let bit = _mm_andnot_si128(is_del, _mm_or_si128(ge_low, is_tab));
+        let mask = _mm_movemask_epi8(bit) as u16;
+        if mask != u16::MAX {
+            return pos + mask.trailing_ones() as usize;
+        }
+        pos += 16;
+    }
+    pos + super::swar::match_header_value_slice(core::slice::from_raw_parts(
+        ptr.add(pos),
+        len - pos,
+    ))
+}
+
+#[allow(dead_code)]
+pub(crate) struct Sse42HeaderMatcher;
+
+impl HeaderMatcher for Sse42HeaderMatcher {
+    #[inline(always)]
+    unsafe fn new() -> Self {
+        Self
+    }
+
+    #[inline(always)]
+    unsafe fn match_name(&self, src: &[u8]) -> usize {
+        super::swar::match_header_name_slice(src)
+    }
+
+    #[inline(always)]
+    unsafe fn match_value(&self, src: &[u8]) -> usize {
+        super::swar::match_header_value_x86_prefix(src, match_header_value_long)
+    }
+}
+
+#[allow(dead_code)]
+#[inline]
+#[target_feature(enable = "sse4.2")]
+pub(crate) unsafe fn parse_headers_block<'h>(
+    src: &[u8],
+    out: &'h mut [MaybeUninit<Header>],
+    hdr: &mut Header,
+    st: &mut State,
+) -> result::Result<ParsedHeaders<'h>, Error> {
+    parse_headers_with_matcher::<Sse42HeaderMatcher>(src, out, hdr, st)
+}
 
 #[target_feature(enable = "sse4.2")]
 pub unsafe fn match_header_name_vectored(bytes: &mut Bytes) {

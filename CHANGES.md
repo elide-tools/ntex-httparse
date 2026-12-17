@@ -1,5 +1,11 @@
 # Changes
 
+## [2.5.0] - 2026-12-17
+
+* Add `parse_headers` and `parse_headers_with_state` (with `ParsedHeaders` and
+  `HeadersStatus`) to parse a block of HTTP headers in one call, keeping
+  hybrid SIMD/SWAR header matching across the entire block
+
 ## [2.4.2] - 2026-11-15
 
 * `parse_chunk_size` rejects chunk extensions that do not match the RFC 9112

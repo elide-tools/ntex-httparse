@@ -1,3 +1,6 @@
+use core::mem::MaybeUninit;
+use core::result;
+
 use crate::{Error, Result, SlicePos, State, Status, iter::Bytes, simd, utils};
 
 /// A parsed header.
@@ -22,6 +25,397 @@ pub enum HeaderParsed {
     Header(usize),
     /// The empty line ending the header section was parsed.
     Eof(usize),
+}
+
+/// Status of a batched header parse returned by [`parse_headers`] and
+/// [`parse_headers_with_state`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum HeadersStatus {
+    /// The empty line ending the header section was parsed.
+    Complete,
+    /// The output slice was filled before the empty line was reached.
+    Full,
+    /// Input ended before the header section completed.
+    ///
+    /// Any headers completed before the incomplete line are returned in
+    /// [`ParsedHeaders::headers`]. Advance the input buffer by
+    /// [`ParsedHeaders::consumed`] before resuming with the updated `Header`
+    /// and `State`.
+    Partial,
+}
+
+/// Result of parsing a batch of headers.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ParsedHeaders<'a> {
+    /// Completed headers with [`SlicePos`] offsets into the `src` slice passed
+    /// to the parse call.
+    pub headers: &'a [Header],
+    /// Number of bytes consumed from `src` by `headers`, plus the terminating
+    /// empty line when `status` is [`HeadersStatus::Complete`].
+    pub consumed: usize,
+    /// Whether the header section finished, filled the output buffer, or needs
+    /// more input.
+    pub status: HeadersStatus,
+}
+
+/// Parse a block of headers from `src` into `out`.
+///
+/// Parses headers in a single pass with hoisted SIMD constants until the
+/// terminating empty line (`\r\n` or `\n`), `out` is full, or `src` ends.
+/// For streaming input that may end mid-header, use
+/// [`parse_headers_with_state`].
+#[inline]
+pub fn parse_headers<'h>(
+    src: &[u8],
+    out: &'h mut [MaybeUninit<Header>],
+) -> result::Result<ParsedHeaders<'h>, Error> {
+    let mut hdr = Header::default();
+    let mut st = State::default();
+    simd::parse_headers_block(src, out, &mut hdr, &mut st)
+}
+
+/// Parse a block of headers from `src` into `out`, resuming an incomplete
+/// header from `hdr` and `st`.
+///
+/// When [`HeadersStatus::Partial`] is returned, any headers completed before
+/// the incomplete line are returned in [`ParsedHeaders::headers`] and
+/// [`ParsedHeaders::consumed`] bytes were consumed by them. `hdr` and `st` are
+/// updated relative to `&src[consumed..]`, so the caller must advance `src` by
+/// `consumed` before resuming.
+///
+/// `st` and `hdr` must come from a previous `Partial` call (after advancing by
+/// its `consumed`), or be `Default`. An invalid state returns
+/// [`Error::HeaderName`].
+#[inline]
+pub fn parse_headers_with_state<'h>(
+    src: &[u8],
+    out: &'h mut [MaybeUninit<Header>],
+    hdr: &mut Header,
+    st: &mut State,
+) -> result::Result<ParsedHeaders<'h>, Error> {
+    simd::parse_headers_block(src, out, hdr, st)
+}
+
+/// Backend-specific SIMD/SWAR matcher whose lookup constants stay live in
+/// registers across an entire header block.
+pub(crate) trait HeaderMatcher {
+    /// Load or initialize backend constants before entering the header loop.
+    ///
+    /// # Safety
+    ///
+    /// Caller must satisfy the backend's CPU target-feature requirements.
+    unsafe fn new() -> Self;
+
+    /// Returns the number of leading valid header-name token bytes in `src`
+    /// (`0..=src.len()`).
+    ///
+    /// # Safety
+    ///
+    /// Caller must satisfy the backend's CPU target-feature requirements.
+    unsafe fn match_name(&self, src: &[u8]) -> usize;
+
+    /// Returns the number of leading valid header-value token bytes in `src`
+    /// (`0..=src.len()`).
+    ///
+    /// # Safety
+    ///
+    /// Caller must satisfy the backend's CPU target-feature requirements.
+    unsafe fn match_value(&self, src: &[u8]) -> usize;
+}
+
+#[inline]
+unsafe fn assume_init_slice(out: &[MaybeUninit<Header>], count: usize) -> &[Header] {
+    debug_assert!(count <= out.len());
+    // SAFETY: Caller guarantees `out[..count]` was initialized via `MaybeUninit::write`.
+    unsafe { core::slice::from_raw_parts(out.as_ptr().cast::<Header>(), count) }
+}
+
+/// Parse a header block using a backend `HeaderMatcher` so SIMD constants stay
+/// hoisted across all header lines.
+///
+/// # Safety
+///
+/// Caller must satisfy `M`'s CPU target-feature requirements.
+#[inline(always)]
+#[allow(clippy::inline_always, clippy::too_many_lines)]
+pub(crate) unsafe fn parse_headers_with_matcher<'h, M: HeaderMatcher>(
+    src: &[u8],
+    out: &'h mut [MaybeUninit<Header>],
+    hdr: &mut Header,
+    st: &mut State,
+) -> result::Result<ParsedHeaders<'h>, Error> {
+    if st.state > 3 || st.start > st.cursor || st.cursor > src.len() {
+        return Err(Error::HeaderName);
+    }
+
+    let mut pos = st.cursor;
+    let mut count = 0usize;
+
+    // Slow path: resume an in-progress header from a previous `Partial` return.
+    // Handled before constructing `M` so `M` and `pos` never escape to a cold call.
+    if st.state != 0 {
+        if out.is_empty() {
+            return Ok(ParsedHeaders {
+                headers: &[],
+                consumed: 0,
+                status: HeadersStatus::Full,
+            });
+        }
+        match resume_one_header(src, hdr, st)? {
+            Status::Complete(HeaderParsed::Header(n)) => {
+                out[0].write(*hdr);
+                count = 1;
+                pos = n;
+                *st = State::default();
+            }
+            Status::Complete(HeaderParsed::Eof(n)) => {
+                *st = State::default();
+                return Ok(ParsedHeaders {
+                    headers: &[],
+                    consumed: n,
+                    status: HeadersStatus::Complete,
+                });
+            }
+            Status::Partial => {
+                return Ok(ParsedHeaders {
+                    headers: &[],
+                    consumed: 0,
+                    status: HeadersStatus::Partial,
+                });
+            }
+        }
+    }
+
+    // SAFETY: upheld by caller.
+    let matcher = unsafe { M::new() };
+    let base = src.as_ptr();
+    let len = src.len();
+    let out_len = out.len();
+
+    // Fast path: parse complete headers with `pos` kept in a register and no
+    // per-phase `State` writes.
+    loop {
+        let completed = pos;
+        if pos >= len {
+            *st = State::default();
+            // SAFETY: `out[..count]` was initialized in prior iterations.
+            let headers = unsafe { assume_init_slice(out, count) };
+            return Ok(ParsedHeaders {
+                headers,
+                consumed: completed,
+                status: HeadersStatus::Partial,
+            });
+        }
+
+        // SAFETY: `pos < len` was checked above.
+        let first = unsafe { *base.add(pos) };
+        if first == b'\r' {
+            if pos + 1 >= len {
+                *st = State::default();
+                // SAFETY: `out[..count]` was initialized in prior iterations.
+                let headers = unsafe { assume_init_slice(out, count) };
+                return Ok(ParsedHeaders {
+                    headers,
+                    consumed: completed,
+                    status: HeadersStatus::Partial,
+                });
+            }
+            // SAFETY: `pos + 1 < len` was checked above.
+            if unsafe { *base.add(pos + 1) } == b'\n' {
+                *st = State::default();
+                // SAFETY: `out[..count]` was initialized in prior iterations.
+                let headers = unsafe { assume_init_slice(out, count) };
+                return Ok(ParsedHeaders {
+                    headers,
+                    consumed: pos + 2,
+                    status: HeadersStatus::Complete,
+                });
+            }
+            return Err(Error::NewLine);
+        }
+        if first == b'\n' {
+            *st = State::default();
+            // SAFETY: `out[..count]` was initialized in prior iterations.
+            let headers = unsafe { assume_init_slice(out, count) };
+            return Ok(ParsedHeaders {
+                headers,
+                consumed: pos + 1,
+                status: HeadersStatus::Complete,
+            });
+        }
+
+        if count == out_len {
+            *st = State::default();
+            // SAFETY: `out[..count]` was initialized in prior iterations.
+            let headers = unsafe { assume_init_slice(out, count) };
+            return Ok(ParsedHeaders {
+                headers,
+                consumed: completed,
+                status: HeadersStatus::Full,
+            });
+        }
+
+        // Phase 1: header name until `:`.
+        let name_start = completed;
+        // SAFETY: `pos <= len` and `M` target features are upheld by caller.
+        pos += unsafe { matcher.match_name(core::slice::from_raw_parts(base.add(pos), len - pos)) };
+        let name_end = pos;
+        if pos >= len {
+            hdr.name.start = 0;
+            *st = State {
+                state: 1,
+                start: 0,
+                cursor: name_end - completed,
+            };
+            // SAFETY: `out[..count]` was initialized in prior iterations.
+            let headers = unsafe { assume_init_slice(out, count) };
+            return Ok(ParsedHeaders {
+                headers,
+                consumed: completed,
+                status: HeadersStatus::Partial,
+            });
+        }
+        // SAFETY: `pos < len` was checked above.
+        if unsafe { *base.add(pos) } != b':' || name_end == name_start {
+            return Err(Error::HeaderName);
+        }
+        pos += 1;
+
+        // Phase 2: skip leading OWS (` ` / `\t`) after `:`.
+        while pos < len {
+            // SAFETY: `pos < len`.
+            let b = unsafe { *base.add(pos) };
+            if b == b' ' || b == b'\t' {
+                pos += 1;
+            } else {
+                break;
+            }
+        }
+        if pos >= len {
+            hdr.name = SlicePos {
+                start: name_start - completed,
+                end: name_end - completed,
+            };
+            *st = State {
+                state: 2,
+                start: 0,
+                cursor: pos - completed,
+            };
+            // SAFETY: `out[..count]` was initialized in prior iterations.
+            let headers = unsafe { assume_init_slice(out, count) };
+            return Ok(ParsedHeaders {
+                headers,
+                consumed: completed,
+                status: HeadersStatus::Partial,
+            });
+        }
+
+        // Phase 3: header value until `\r\n` or `\n`. If the header has an
+        // empty value (`\r\n` or `\n` right after OWS), `match_value` returns 0.
+        let val_start = pos;
+        // SAFETY: `pos <= len` and `M` target features are upheld by caller.
+        pos +=
+            unsafe { matcher.match_value(core::slice::from_raw_parts(base.add(pos), len - pos)) };
+        let mut val_end = pos;
+        if pos >= len {
+            hdr.name = SlicePos {
+                start: name_start - completed,
+                end: name_end - completed,
+            };
+            hdr.value.start = val_start - completed;
+            *st = State {
+                state: 3,
+                start: 0,
+                cursor: val_end - completed,
+            };
+            // SAFETY: `out[..count]` was initialized in prior iterations.
+            let headers = unsafe { assume_init_slice(out, count) };
+            return Ok(ParsedHeaders {
+                headers,
+                consumed: completed,
+                status: HeadersStatus::Partial,
+            });
+        }
+
+        // SAFETY: `pos < len` was checked above.
+        let term = unsafe { *base.add(pos) };
+        if term == b'\r' {
+            if pos + 1 >= len {
+                hdr.name = SlicePos {
+                    start: name_start - completed,
+                    end: name_end - completed,
+                };
+                if val_end == val_start {
+                    // Stay in state 2 so resuming an empty value resets `hdr.value`
+                    // instead of trimming backwards past `val_start`.
+                    *st = State {
+                        state: 2,
+                        start: 0,
+                        cursor: val_start - completed,
+                    };
+                } else {
+                    hdr.value.start = val_start - completed;
+                    *st = State {
+                        state: 3,
+                        start: 0,
+                        cursor: val_end - completed,
+                    };
+                }
+                // SAFETY: `out[..count]` was initialized in prior iterations.
+                let headers = unsafe { assume_init_slice(out, count) };
+                return Ok(ParsedHeaders {
+                    headers,
+                    consumed: completed,
+                    status: HeadersStatus::Partial,
+                });
+            }
+            // SAFETY: `pos + 1 < len` was checked above.
+            if unsafe { *base.add(pos + 1) } != b'\n' {
+                return Err(Error::HeaderValue);
+            }
+            pos += 2;
+        } else if term == b'\n' {
+            pos += 1;
+        } else {
+            return Err(Error::HeaderValue);
+        }
+
+        // Trim trailing SP / HTAB. `src[val_start]` is non-OWS when non-empty.
+        while val_end > val_start {
+            // SAFETY: `val_start < val_end <= len`.
+            let b = unsafe { *base.add(val_end - 1) };
+            if b == b' ' || b == b'\t' {
+                val_end -= 1;
+            } else {
+                break;
+            }
+        }
+        let value = if val_end == val_start {
+            SlicePos::default()
+        } else {
+            SlicePos {
+                start: val_start,
+                end: val_end,
+            }
+        };
+        // SAFETY: `count < out_len` was checked above.
+        unsafe {
+            out.get_unchecked_mut(count).write(Header {
+                name: SlicePos {
+                    start: name_start,
+                    end: name_end,
+                },
+                value,
+            });
+        }
+        count += 1;
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn resume_one_header(src: &[u8], hdr: &mut Header, st: &mut State) -> Result<HeaderParsed> {
+    hdr.parse_with_state(src, st)
 }
 
 impl Header {
@@ -159,4 +553,320 @@ fn parse_header_iter_uninit(
     bytes.commit();
 
     Ok(Status::Complete(HeaderParsed::Header(bytes.cursor())))
+}
+
+#[cfg(test)]
+mod tests {
+    use core::mem::MaybeUninit;
+
+    use super::*;
+
+    type ParsedList = Vec<(Vec<u8>, Vec<u8>)>;
+
+    /// Reference parse using `Header::parse_with_state` one header at a time.
+    fn ref_parse_all(buf: &[u8]) -> result::Result<(ParsedList, usize), Error> {
+        let mut out = Vec::new();
+        let mut pos = 0;
+        let mut hdr = Header::default();
+        let mut st = State::default();
+        loop {
+            match hdr.parse_with_state(&buf[pos..], &mut st)? {
+                Status::Complete(HeaderParsed::Header(l)) => {
+                    let s = &buf[pos..];
+                    out.push((
+                        s[hdr.name.start..hdr.name.end].to_vec(),
+                        s[hdr.value.start..hdr.value.end].to_vec(),
+                    ));
+                    pos += l;
+                    st = State::default();
+                }
+                Status::Complete(HeaderParsed::Eof(l)) => {
+                    pos += l;
+                    return Ok((out, pos));
+                }
+                Status::Partial => panic!("reference input unexpectedly partial"),
+            }
+        }
+    }
+
+    fn batch_parse_chunked(
+        buf: &[u8],
+        chunk: usize,
+        out_cap: usize,
+    ) -> result::Result<(ParsedList, usize), Error> {
+        let mut result = Vec::new();
+        let mut out = vec![MaybeUninit::uninit(); out_cap];
+        let mut hdr = Header::default();
+        let mut st = State::default();
+        let mut consumed_total = 0usize;
+        let mut fed = 0usize;
+
+        loop {
+            let src = &buf[consumed_total..fed];
+            let parsed = parse_headers_with_state(src, &mut out, &mut hdr, &mut st)?;
+            for h in parsed.headers {
+                result.push((
+                    src[h.name.start..h.name.end].to_vec(),
+                    src[h.value.start..h.value.end].to_vec(),
+                ));
+            }
+            consumed_total += parsed.consumed;
+            match parsed.status {
+                HeadersStatus::Complete => return Ok((result, consumed_total)),
+                HeadersStatus::Full => {
+                    assert!(out_cap > 0, "Full with zero cap would spin");
+                }
+                HeadersStatus::Partial => {
+                    assert!(fed != buf.len(), "batch parse unexpectedly partial at EOF");
+                    fed = (fed + chunk).min(buf.len());
+                }
+            }
+        }
+    }
+
+    /// STATEMENT: `parse_headers_with_state` produces the exact same header names,
+    /// trimmed values, and consumed byte count as `Header::parse_with_state`,
+    /// both on complete buffers and under arbitrary streaming and output-capacity splits.
+    ///
+    /// HOW:
+    /// - Parse diverse header blocks (empty, short, long browser block with >32B
+    ///   names/values, OWS, empty values, tabs, obs-text, LF-only endings) with
+    ///   `Header::parse_with_state` as the reference.
+    /// - Re-parse each block with `parse_headers` and with `parse_headers_with_state`
+    ///   across input chunk sizes (1, 2, 7, 16, 32, full) and output capacities
+    ///   (1, 2, 4, exact count, 64) and assert identical headers and consumed lengths.
+    #[test]
+    fn batch_headers_match_single_header_parser() {
+        let long_name = "X-".to_string() + &"LongName".repeat(6); // 50 bytes
+        let long_val = "val-".to_string() + &"0123456789abcdef".repeat(5); // 84 bytes
+        let mut obs_case = b"Host: example.com\r\nX-Obs: \x80\xff\t  mid \t \r\nEmpty:\r\nEmpty-Ws:   \t \r\nLF-Only: ok\n".to_vec();
+        obs_case.extend_from_slice(long_name.as_bytes());
+        obs_case.extend_from_slice(b":   ");
+        obs_case.extend_from_slice(long_val.as_bytes());
+        obs_case.extend_from_slice(b"  \t\r\n\r\ntrailing body");
+
+        let cases: &[&[u8]] = &[
+            b"\r\n",
+            b"\n",
+            b"\r\ntrailing",
+            b"Host: example.com\r\n\r\n",
+            b"Host: example.com\r\nConnection: keep-alive\r\n\r\n",
+            b"Host: www.kittyhell.com\r\n\
+User-Agent: Mozilla/5.0 (Macintosh; U; Intel Mac OS X 10.6; ja-JP-mac; rv:1.9.2.3) Gecko/20100401 Firefox/3.6.3 Pathtraq/0.9\r\n\
+Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n\
+Accept-Language: ja,en-us;q=0.7,en;q=0.3\r\n\
+Accept-Encoding: gzip,deflate\r\n\
+Accept-Charset: Shift_JIS,utf-8;q=0.7,*;q=0.7\r\n\
+Keep-Alive: 115\r\n\
+Connection: keep-alive\r\n\
+Cookie: wp_ozh_wsa_visits=2; wp_ozh_wsa_visit_lasttime=xxxxxxxxxx; __utma=xxxxxxxxx.xxxxxxxxxx.xxxxxxxxxx.xxxxxxxxxx.xxxxxxxxxx.x\r\n\r\n",
+            &obs_case,
+        ];
+
+        for case in cases {
+            let (ref_hdrs, ref_len) = ref_parse_all(case).unwrap();
+
+            // Full buffer with `parse_headers`
+            let mut out = [const { MaybeUninit::uninit() }; 32];
+            let parsed = parse_headers(case, &mut out).unwrap();
+            assert_eq!(parsed.status, HeadersStatus::Complete);
+            assert_eq!(parsed.consumed, ref_len);
+            let got: Vec<_> = parsed
+                .headers
+                .iter()
+                .map(|h| {
+                    (
+                        case[h.name.start..h.name.end].to_vec(),
+                        case[h.value.start..h.value.end].to_vec(),
+                    )
+                })
+                .collect();
+            assert_eq!(got, ref_hdrs);
+
+            // Chunked streaming and varying output capacities including exact-fit.
+            let mut caps = vec![1, 2, 4, 64];
+            if !ref_hdrs.is_empty() {
+                caps.push(ref_hdrs.len());
+            }
+            for &cap in &caps {
+                for &chunk in &[1, 2, 7, 16, 32, case.len().max(1)] {
+                    let (got, len) = batch_parse_chunked(case, chunk, cap).unwrap();
+                    assert_eq!(len, ref_len, "cap={cap} chunk={chunk}");
+                    assert_eq!(got, ref_hdrs, "cap={cap} chunk={chunk}");
+                }
+            }
+        }
+    }
+
+    /// STATEMENT: `parse_headers_with_state` handles zero-length output slices,
+    /// partial line endings, invalid states, and all syntax errors identically to
+    /// `Header::parse_with_state`.
+    ///
+    /// HOW:
+    /// - Check empty output slice on `\r\n`, `\n`, `\r`, empty input, a header
+    ///   line (`Full`), and an in-progress resumed state (`Full`).
+    /// - Check invalid `State` inputs return `Error::HeaderName`.
+    /// - Check invalid bytes at every relevant boundary in header names, colons,
+    ///   values, and CRLFs match `Header::parse_with_state`'s error variant.
+    #[test]
+    fn batch_headers_errors_and_edge_cases() {
+        let mut hdr = Header::default();
+        let mut st = State::default();
+
+        // Empty output slice behavior
+        let p = parse_headers_with_state(b"\r\n", &mut [], &mut hdr, &mut st).unwrap();
+        assert_eq!(p.status, HeadersStatus::Complete);
+        assert_eq!(p.consumed, 2);
+        assert_eq!(p.headers, []);
+
+        let p = parse_headers_with_state(b"\n", &mut [], &mut hdr, &mut st).unwrap();
+        assert_eq!(p.status, HeadersStatus::Complete);
+        assert_eq!(p.consumed, 1);
+
+        let p = parse_headers_with_state(b"\r", &mut [], &mut hdr, &mut st).unwrap();
+        assert_eq!(p.status, HeadersStatus::Partial);
+        assert_eq!(p.consumed, 0);
+
+        let p = parse_headers_with_state(b"Host: a\r\n\r\n", &mut [], &mut hdr, &mut st).unwrap();
+        assert_eq!(p.status, HeadersStatus::Full);
+        assert_eq!(p.consumed, 0);
+
+        // Resuming an in-progress header with an empty output slice returns Full without mutating st
+        let mut partial_st = State {
+            state: 1,
+            start: 0,
+            cursor: 2,
+        };
+        let p = parse_headers_with_state(b"Host: a\r\n\r\n", &mut [], &mut hdr, &mut partial_st)
+            .unwrap();
+        assert_eq!(p.status, HeadersStatus::Full);
+        assert_eq!(partial_st.state, 1);
+
+        // Invalid states
+        let mut out = [const { MaybeUninit::uninit() }; 4];
+        for bad_st in [
+            State {
+                state: 4,
+                start: 0,
+                cursor: 0,
+            },
+            State {
+                state: 0,
+                start: 2,
+                cursor: 1,
+            },
+            State {
+                state: 0,
+                start: 0,
+                cursor: 12,
+            },
+        ] {
+            let mut s = bad_st;
+            assert_eq!(
+                parse_headers_with_state(b"Host: a\r\n\r\n", &mut out, &mut hdr, &mut s),
+                Err(Error::HeaderName)
+            );
+        }
+
+        // Syntax errors match single-header parser
+        let bad_cases: &[(&[u8], Error)] = &[
+            (b": value\r\n\r\n", Error::HeaderName),
+            (b" Host: a\r\n\r\n", Error::HeaderName),
+            (b"\tHost: a\r\n\r\n", Error::HeaderName),
+            (b"Ho st: a\r\n\r\n", Error::HeaderName),
+            (b"Host\x80: a\r\n\r\n", Error::HeaderName),
+            (b"Host\x7f: a\r\n\r\n", Error::HeaderName),
+            (b"0123456789abcdef\x00: a\r\n\r\n", Error::HeaderName),
+            (
+                b"0123456789abcdef0123456789abcdef\x80: a\r\n\r\n",
+                Error::HeaderName,
+            ),
+            (b"\rx", Error::NewLine),
+            (b"Host: a\r\n\rx", Error::NewLine),
+            (b"Host: \x00\r\n\r\n", Error::HeaderValue),
+            (b"Host: a\x7fb\r\n\r\n", Error::HeaderValue),
+            (b"Host: 0123456789abcdef\x01\r\n\r\n", Error::HeaderValue),
+            (
+                b"Host: 0123456789abcdef0123456789abcdef\x1f\r\n\r\n",
+                Error::HeaderValue,
+            ),
+            (b"Host: a\rx\r\n\r\n", Error::HeaderValue),
+            (b"Host: \rx\r\n\r\n", Error::HeaderValue),
+        ];
+
+        for &(buf, expected) in bad_cases {
+            assert_eq!(ref_parse_all(buf), Err(expected), "ref mismatch on {buf:?}");
+            assert_eq!(
+                parse_headers(buf, &mut out),
+                Err(expected),
+                "batch mismatch on {buf:?}"
+            );
+            // Also verify 1-byte streaming hits the same error
+            let mut h = Header::default();
+            let mut s = State::default();
+            let mut consumed = 0;
+            let mut got = None;
+            for fed in 1..=buf.len() {
+                match parse_headers_with_state(&buf[consumed..fed], &mut out, &mut h, &mut s) {
+                    Ok(p) => consumed += p.consumed,
+                    Err(e) => {
+                        got = Some(e);
+                        break;
+                    }
+                }
+            }
+            assert_eq!(got, Some(expected), "stream mismatch on {buf:?}");
+        }
+    }
+
+    /// STATEMENT: Every byte value `0x00..=0xFF` is classified identically by the
+    /// batched header parser and the `TOKEN_MAP` / `HEADER_VALUE_MAP` tables across
+    /// 8-, 16-, and 32-byte boundaries.
+    ///
+    /// HOW:
+    /// - Place every byte `0..=255` at offsets `0, 1, 7, 15, 16, 31, 32` inside
+    ///   header names and header values, parse with `parse_headers`, and confirm
+    ///   acceptance matches `TOKEN_MAP` / `HEADER_VALUE_MAP`.
+    #[test]
+    fn batch_headers_byte_classification_exhaustive() {
+        let mut out = [const { MaybeUninit::uninit() }; 4];
+
+        // Header name byte classification across SIMD boundaries
+        for pos in [0, 1, 7, 15, 16, 31, 32] {
+            for b in 0..=255u8 {
+                if matches!(b, b':' | b'\r' | b'\n') {
+                    continue;
+                }
+                let mut buf = vec![b'a'; pos + 4];
+                buf[pos] = b;
+                buf.extend_from_slice(b": v\r\n\r\n");
+                let res = parse_headers(&buf, &mut out);
+                assert_eq!(
+                    res.is_ok(),
+                    utils::TOKEN_MAP[b as usize],
+                    "name byte {b:#04x} at pos {pos}"
+                );
+            }
+        }
+
+        // Header value byte classification across SIMD boundaries
+        for pos in [0, 1, 7, 15, 16, 31, 32] {
+            for b in 0..=255u8 {
+                if matches!(b, b'\r' | b'\n') {
+                    continue;
+                }
+                let mut buf = b"H: ".to_vec();
+                let start = buf.len();
+                buf.extend(core::iter::repeat_n(b'v', pos + 4));
+                buf[start + pos] = b;
+                buf.extend_from_slice(b"\r\n\r\n");
+                let res = parse_headers(&buf, &mut out);
+                assert_eq!(
+                    res.is_ok(),
+                    utils::HEADER_VALUE_MAP[b as usize],
+                    "value byte {b:#04x} at pos {pos}"
+                );
+            }
+        }
+    }
 }
