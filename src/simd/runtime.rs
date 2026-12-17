@@ -56,13 +56,13 @@ pub fn match_uri_vectored(bytes: &mut Bytes) {
     }
 }
 
-pub fn match_uri_ascii_vectored<const Q: bool>(bytes: &mut Bytes) {
+pub fn match_uri_ascii_vectored(bytes: &mut Bytes, query: &mut Option<usize>) {
     // SAFETY: calls are guarded by a feature check
     unsafe {
         match get_runtime_feature() {
-            AVX2 => avx2::match_uri_ascii_vectored::<Q>(bytes),
-            SSE42 => sse42::match_uri_ascii_vectored::<Q>(bytes),
-            _ /* NOP */ => super::swar::match_uri_ascii_vectored::<Q>(bytes),
+            AVX2 => avx2::match_uri_ascii_vectored(bytes, query),
+            SSE42 => sse42::match_uri_ascii_vectored(bytes, query),
+            _ /* NOP */ => super::swar::match_uri_ascii_vectored(bytes, query),
         }
     }
 }

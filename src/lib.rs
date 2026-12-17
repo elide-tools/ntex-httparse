@@ -666,26 +666,17 @@ fn parse_target_inner(
     ascii: &mut bool,
 ) -> Result<SlicePos> {
     let start = bytes.start();
-    // the ASCII scans stop at the first `?` and the first high byte, a
-    // non-ASCII target is finished with the plain scan
-    loop {
-        if !*ascii {
+    // the ASCII scan records the first `?` in a single pass and stops at the
+    // first byte outside `0x21..=0x7E`; a non-ASCII target is finished with
+    // the plain scan
+    if *ascii {
+        simd::match_uri_ascii_vectored(bytes, query);
+        if bytes.peek().is_some_and(|b| b >= 0x80) {
+            *ascii = false;
             simd::match_uri_vectored(bytes);
-            break;
         }
-        if query.is_none() {
-            simd::match_uri_ascii_vectored::<true>(bytes);
-        } else {
-            simd::match_uri_ascii_vectored::<false>(bytes);
-        }
-        match bytes.peek() {
-            Some(b'?') if query.is_none() => {
-                *query = Some(bytes.cursor());
-                bytes.advance(1);
-            }
-            Some(b) if b >= 0x80 => *ascii = false,
-            _ => break,
-        }
+    } else {
+        simd::match_uri_vectored(bytes);
     }
     let end = bytes.cursor();
 
@@ -2630,6 +2621,17 @@ mod tests {
             assert_eq!(resumed.path, req.path);
             assert_eq!(resumed.query, query, "resumed {target:?}");
             assert_eq!(resumed.path_ascii, ascii, "resumed {target:?}");
+        }
+
+        // A `?` in a following header within the same SIMD window must not be
+        // reported as the target's query.
+        for tail in [
+            b"GET /a HTTP/1.1\r\nX: ?\r\n\r\n".as_slice(),
+            b"GET /pipeline HTTP/1.1\r\nX-Q: ?1234567890\r\n\r\n".as_slice(),
+        ] {
+            assert!(req.parse(tail).unwrap().is_complete());
+            assert_eq!(req.query, None, "{tail:?}");
+            assert!(req.path_ascii);
         }
     }
 

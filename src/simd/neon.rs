@@ -51,21 +51,65 @@ pub fn match_uri_vectored(bytes: &mut Bytes) {
 }
 
 /// Like [`match_uri_vectored`], but also stops at bytes `0x80..=0xFF`, and
-/// at `?` if `Q` is set.
+/// records the cursor position of the first `?` in `query` if it is `None`.
 #[inline]
-pub fn match_uri_ascii_vectored<const Q: bool>(bytes: &mut Bytes) {
-    while bytes.as_ref().len() >= 16 {
-        // SAFETY: ensured that there are at least 16 bytes remaining
-        unsafe {
-            let advance = match_url_ascii_char_16_neon::<Q>(bytes.as_ref().as_ptr());
-            bytes.advance(advance);
-
-            if advance != 16 {
+pub fn match_uri_ascii_vectored(bytes: &mut Bytes, query: &mut Option<usize>) {
+    if query.is_none() {
+        while bytes.as_ref().len() >= 16 {
+            // SAFETY: ensured that there are at least 16 bytes remaining
+            unsafe {
+                let input = vld1q_u8(bytes.as_ref().as_ptr());
+                // Invalid ASCII URI bytes: outside %x21-%x7e.
+                let invalid = vorrq_u8(
+                    vcleq_u8(input, vdupq_n_u8(0x20)),
+                    vcgeq_u8(input, vdupq_n_u8(0x7F)),
+                );
+                let q = vceqq_u8(input, vdupq_n_u8(b'?'));
+                let inv_nib = nibble_mask(invalid);
+                let q_nib = nibble_mask(q);
+                if inv_nib == 0 {
+                    if q_nib == 0 {
+                        bytes.advance(16);
+                        continue;
+                    }
+                    *query = Some(bytes.cursor() + first_nibble_pos(q_nib));
+                    bytes.advance(16);
+                    break;
+                }
+                let advance = first_nibble_pos(inv_nib);
+                if q_nib != 0 {
+                    let qpos = first_nibble_pos(q_nib);
+                    if qpos < advance {
+                        *query = Some(bytes.cursor() + qpos);
+                    }
+                }
+                bytes.advance(advance);
                 return;
             }
         }
     }
-    super::swar::match_uri_ascii_vectored::<Q>(bytes);
+
+    if query.is_some() {
+        while bytes.as_ref().len() >= 16 {
+            // SAFETY: ensured that there are at least 16 bytes remaining
+            unsafe {
+                let input = vld1q_u8(bytes.as_ref().as_ptr());
+                let invalid = vorrq_u8(
+                    vcleq_u8(input, vdupq_n_u8(0x20)),
+                    vcgeq_u8(input, vdupq_n_u8(0x7F)),
+                );
+                let inv_nib = nibble_mask(invalid);
+                if inv_nib == 0 {
+                    bytes.advance(16);
+                    continue;
+                }
+                bytes.advance(first_nibble_pos(inv_nib));
+                return;
+            }
+        }
+    }
+
+    super::swar::match_uri_ascii_vectored(bytes, query);
 }
 
 const fn bit_set(x: u8) -> bool {
@@ -155,21 +199,22 @@ unsafe fn match_url_char_16_neon(ptr: *const u8) -> usize {
 }
 
 #[inline]
-unsafe fn match_url_ascii_char_16_neon<const Q: bool>(ptr: *const u8) -> usize {
-    let input = vld1q_u8(ptr);
+unsafe fn nibble_mask(mask: uint8x16_t) -> u64 {
+    // Each lane of `mask` is `0x00` or `0xFF`; narrowing right-shift by 4
+    // packs all 16 lanes into a single 64-bit nibble mask (4 bits per byte).
+    vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(
+        mask,
+    ))))
+}
 
-    // %x21-%x7e
-    let result = vandq_u8(
-        vcgtq_u8(input, vdupq_n_u8(0x20)),
-        vcltq_u8(input, vdupq_n_u8(0x7F)),
-    );
-    let result = if Q {
-        vbicq_u8(result, vceqq_u8(input, vdupq_n_u8(b'?')))
+#[inline]
+fn first_nibble_pos(nib: u64) -> usize {
+    let bits = if cfg!(target_endian = "little") {
+        nib.trailing_zeros()
     } else {
-        result
+        nib.leading_zeros()
     };
-
-    offsetz(result) as usize
+    (bits >> 2) as usize
 }
 
 #[inline]

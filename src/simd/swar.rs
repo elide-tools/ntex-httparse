@@ -31,28 +31,71 @@ pub fn match_uri_vectored(bytes: &mut Bytes) {
 }
 
 /// Like [`match_uri_vectored`], but also stops at bytes `0x80..=0xFF`, and
-/// at `?` if `Q` is set.
+/// records the cursor position of the first `?` in `query` if it is `None`.
 #[inline]
-pub fn match_uri_ascii_vectored<const Q: bool>(bytes: &mut Bytes) {
-    loop {
-        if let Some(bytes8) = bytes.peek_n::<BLOCK_SIZE>() {
-            let n = match_uri_ascii_char_8_swar::<Q>(bytes8);
-            // using peek_n to retrieve the bytes ensures that there are at least n more bytes
-            // in `bytes`, so calling `advance(n)` is safe.
-            bytes.advance(n);
-            if n == BLOCK_SIZE {
+pub fn match_uri_ascii_vectored(bytes: &mut Bytes, query: &mut Option<usize>) {
+    const M128: usize = uniform_block(128);
+
+    if query.is_none() {
+        loop {
+            let Some(bytes8) = bytes.peek_n::<BLOCK_SIZE>() else {
+                match_uri_ascii_tail(bytes, query);
+                return;
+            };
+            let (inv_raw, q_raw) = match_uri_ascii_masks_8_swar(bytes8);
+            if ((inv_raw | q_raw) & M128) == 0 {
+                // using peek_n to retrieve the bytes ensures that there are at least
+                // BLOCK_SIZE more bytes in `bytes`, so calling `advance` is safe.
+                bytes.advance(BLOCK_SIZE);
                 continue;
             }
+            let inv_mask = inv_raw & M128;
+            let q_mask = q_raw & M128;
+            if inv_mask == 0 {
+                *query = Some(bytes.cursor() + first_byte_pos(q_mask));
+                bytes.advance(BLOCK_SIZE);
+                break;
+            }
+            let n = first_byte_pos(inv_mask);
+            if q_mask != 0 {
+                let q = first_byte_pos(q_mask);
+                if q < n {
+                    *query = Some(bytes.cursor() + q);
+                }
+            }
+            bytes.advance(n);
+            return;
         }
-        if let Some(b) = bytes.peek()
-            && b.is_ascii()
-            && utils::is_uri_token(b)
-            && !(Q && b == b'?')
-        {
-            bytes.advance(1);
+    }
+
+    while let Some(bytes8) = bytes.peek_n::<BLOCK_SIZE>() {
+        let inv_mask = match_uri_ascii_inv_mask_8_swar(bytes8);
+        if inv_mask == 0 {
+            bytes.advance(BLOCK_SIZE);
             continue;
         }
-        break;
+        bytes.advance(first_byte_pos(inv_mask));
+        return;
+    }
+
+    while let Some(b) = bytes.peek()
+        && b.is_ascii()
+        && utils::is_uri_token(b)
+    {
+        bytes.advance(1);
+    }
+}
+
+#[inline]
+fn match_uri_ascii_tail(bytes: &mut Bytes, query: &mut Option<usize>) {
+    while let Some(b) = bytes.peek()
+        && b.is_ascii()
+        && utils::is_uri_token(b)
+    {
+        if b == b'?' && query.is_none() {
+            *query = Some(bytes.cursor());
+        }
+        bytes.advance(1);
     }
 }
 
@@ -168,30 +211,52 @@ fn match_uri_char_8_swar(block: ByteBlock) -> usize {
     offsetnz((lt | eq_del) & M128)
 }
 
-// A byte-wise range-check on an entire word/block,
-// ensuring all bytes in the word satisfy `33 <= (x != 127) <= 126`, and
-// `x != '?'` if `Q` is set
+// Byte-wise unmasked indicators for ASCII URI bytes (`0x21..=0x7E`): returns
+// `(inv_raw, q_raw)` where bit 7 of each byte lane is set on a match.
+// Uses little-endian lane order so subtraction borrows only flow to higher
+// byte indices and never corrupt the first matching lane.
 #[inline]
-fn match_uri_ascii_char_8_swar<const Q: bool>(block: ByteBlock) -> usize {
+fn match_uri_ascii_masks_8_swar(block: ByteBlock) -> (usize, usize) {
     const BM: usize = uniform_block(0x21);
     const ONE: usize = uniform_block(0x01);
     const DEL: usize = uniform_block(0x7f);
     const QM: usize = uniform_block(b'?');
-    const M128: usize = uniform_block(128);
 
-    let x = usize::from_ne_bytes(block);
-    let lt = x.wrapping_sub(BM) & !x; // <= m
+    let x = usize::from_le_bytes(block);
+    let lt = x.wrapping_sub(BM) & !x; // <= 0x20
 
     let xor_del = x ^ DEL;
     let eq_del = xor_del.wrapping_sub(ONE) & !xor_del; // == DEL
 
+    // Every byte >= 0x80 already has bit 7 set in `inv_raw` (via `| x`), so
+    // `q_raw` only needs to be exact on ASCII lanes (`0x00..=0x7F`), where
+    // `(x ^ '?') - 1` has bit 7 set iff `x == '?'` (for the first match).
+    let q_raw = (x ^ QM).wrapping_sub(ONE);
+
     // `x` itself marks bytes >= 128
-    let mut stop = lt | eq_del | x;
-    if Q {
-        let xor_q = x ^ QM;
-        stop |= xor_q.wrapping_sub(ONE) & !xor_q; // == '?'
-    }
-    offsetnz(stop & M128)
+    (lt | eq_del | x, q_raw)
+}
+
+#[inline]
+fn first_byte_pos(mask: usize) -> usize {
+    (mask.trailing_zeros() >> 3) as usize
+}
+
+// Byte-wise mask for bytes outside ASCII URI (`0x21..=0x7E`), bit 7 set per lane.
+#[inline]
+fn match_uri_ascii_inv_mask_8_swar(block: ByteBlock) -> usize {
+    const BM: usize = uniform_block(0x21);
+    const ONE: usize = uniform_block(0x01);
+    const DEL: usize = uniform_block(0x7f);
+    const M128: usize = uniform_block(128);
+
+    let x = usize::from_le_bytes(block);
+    let lt = x.wrapping_sub(BM) & !x; // <= 0x20
+
+    let xor_del = x ^ DEL;
+    let eq_del = xor_del.wrapping_sub(ONE) & !xor_del; // == DEL
+
+    (lt | eq_del | x) & M128
 }
 
 // A byte-wise range-check on an entire word/block,

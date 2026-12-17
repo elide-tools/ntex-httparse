@@ -70,36 +70,65 @@ pub unsafe fn match_uri_vectored(bytes: &mut Bytes) {
 }
 
 /// Like [`match_uri_vectored`], but also stops at bytes `0x80..=0xFF`, and
-/// at `?` if `Q` is set.
+/// records the cursor position of the first `?` in `query` if it is `None`.
 #[inline]
 #[target_feature(enable = "avx2")]
-pub unsafe fn match_uri_ascii_vectored<const Q: bool>(bytes: &mut Bytes) {
+pub unsafe fn match_uri_ascii_vectored(bytes: &mut Bytes, query: &mut Option<usize>) {
     #[cfg(target_arch = "x86")]
     use core::arch::x86::*;
     #[cfg(target_arch = "x86_64")]
     use core::arch::x86_64::*;
 
-    while bytes.as_ref().len() >= 32 {
-        // %x21-%x7e, signed comparison rejects %x80-%xff
-        let dat = _mm256_lddqu_si256(bytes.as_ref().as_ptr() as *const _);
-        let low = _mm256_cmpgt_epi8(dat, _mm256_set1_epi8(0x20));
-        let mut stop = _mm256_cmpeq_epi8(dat, _mm256_set1_epi8(0x7f));
-        if Q {
-            stop = _mm256_or_si256(
-                stop,
-                _mm256_cmpeq_epi8(dat, _mm256_set1_epi8(b'?'.cast_signed())),
-            );
-        }
-        let res = _mm256_movemask_epi8(_mm256_andnot_si256(stop, low)) as u32;
-        let advance = res.trailing_ones() as usize;
+    if query.is_none() {
+        while bytes.as_ref().len() >= 32 {
+            // %x21-%x7e, signed comparison rejects %x80-%xff
+            let dat = _mm256_lddqu_si256(bytes.as_ref().as_ptr() as *const _);
+            let low = _mm256_cmpgt_epi8(dat, _mm256_set1_epi8(0x20));
+            let del = _mm256_cmpeq_epi8(dat, _mm256_set1_epi8(0x7f));
+            let q = _mm256_cmpeq_epi8(dat, _mm256_set1_epi8(b'?'.cast_signed()));
+            let stop = _mm256_or_si256(del, q);
+            let res = _mm256_movemask_epi8(_mm256_andnot_si256(stop, low)) as u32;
 
-        if advance != 32 {
+            if res == u32::MAX {
+                bytes.advance(32);
+                continue;
+            }
+
+            // Every `?` byte is in %x21-%x7e, so `res | qmask` restores the
+            // exact valid-ASCII mask without recomputing `andnot(del, low)`.
+            let qmask = _mm256_movemask_epi8(q) as u32;
+            let valid = res | qmask;
+            let advance = valid.trailing_ones() as usize;
+            if qmask != 0 {
+                let qpos = qmask.trailing_zeros() as usize;
+                if qpos < advance {
+                    *query = Some(bytes.cursor() + qpos);
+                }
+            }
             bytes.advance(advance);
+            if valid != u32::MAX {
+                return;
+            }
+            break;
+        }
+    }
+
+    if query.is_some() {
+        while bytes.as_ref().len() >= 32 {
+            let dat = _mm256_lddqu_si256(bytes.as_ref().as_ptr() as *const _);
+            let low = _mm256_cmpgt_epi8(dat, _mm256_set1_epi8(0x20));
+            let del = _mm256_cmpeq_epi8(dat, _mm256_set1_epi8(0x7f));
+            let res = _mm256_movemask_epi8(_mm256_andnot_si256(del, low)) as u32;
+            if res == u32::MAX {
+                bytes.advance(32);
+                continue;
+            }
+            bytes.advance(res.trailing_ones() as usize);
             return;
         }
-        bytes.advance(32);
     }
-    super::swar::match_uri_ascii_vectored::<Q>(bytes);
+
+    super::swar::match_uri_ascii_vectored(bytes, query);
 }
 
 #[inline(always)]
