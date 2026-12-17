@@ -6,38 +6,89 @@ use core::mem::MaybeUninit;
 use core::result;
 
 use crate::headers::{Header, HeaderMatcher, ParsedHeaders, parse_headers_with_matcher};
+#[cfg(test)]
 use crate::iter::Bytes;
 use crate::{Error, State};
 
 /// Out-of-line 32-byte AVX2 header-value scanner for values past the inline
 /// SWAR prefix. Keeps `pos += 32` independent of `tzcnt` on the loop edge and
-/// finishes the `< 32` byte tail with inline SWAR in a clean register frame.
+/// covers any `< 32` byte tail with a single overlapping 32-byte load.
 #[inline(never)]
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn match_header_value_long(src: &[u8]) -> usize {
-    let low = _mm256_set1_epi8(0x20);
-    let tab = _mm256_set1_epi8(0x09);
-    let del = _mm256_set1_epi8(0x7f);
-
     let len = src.len();
-    let ptr = src.as_ptr();
-    let mut pos = 0usize;
-    while pos + 32 <= len {
-        let dat = _mm256_lddqu_si256(ptr.add(pos) as *const _);
-        let ge_low = _mm256_cmpeq_epi8(_mm256_max_epu8(dat, low), dat);
-        let is_tab = _mm256_cmpeq_epi8(dat, tab);
-        let is_del = _mm256_cmpeq_epi8(dat, del);
-        let bit = _mm256_andnot_si256(is_del, _mm256_or_si256(ge_low, is_tab));
-        let mask = _mm256_movemask_epi8(bit) as u32;
-        if mask != u32::MAX {
-            return pos + mask.trailing_ones() as usize;
+    if len >= 32 {
+        let ptr = src.as_ptr();
+        let end = len - 32;
+        let low = _mm256_set1_epi8(0x20);
+        let tab = _mm256_set1_epi8(0x09);
+        let del = _mm256_set1_epi8(0x7f);
+
+        let mut pos = 0usize;
+        loop {
+            let dat = _mm256_lddqu_si256(ptr.add(pos) as *const _);
+            let ge_low = _mm256_cmpeq_epi8(_mm256_max_epu8(dat, low), dat);
+            let is_tab = _mm256_cmpeq_epi8(dat, tab);
+            let is_del = _mm256_cmpeq_epi8(dat, del);
+            let bit = _mm256_andnot_si256(is_del, _mm256_or_si256(ge_low, is_tab));
+            let mask = _mm256_movemask_epi8(bit) as u32;
+            if mask != u32::MAX {
+                return pos + mask.trailing_ones() as usize;
+            }
+            pos += 32;
+            if pos > end {
+                break;
+            }
         }
-        pos += 32;
+        if pos < len {
+            if !super::is_header_value_byte(*ptr.add(pos)) {
+                return pos;
+            }
+            let dat = _mm256_lddqu_si256(ptr.add(end) as *const _);
+            let ge_low = _mm256_cmpeq_epi8(_mm256_max_epu8(dat, low), dat);
+            let is_tab = _mm256_cmpeq_epi8(dat, tab);
+            let is_del = _mm256_cmpeq_epi8(dat, del);
+            let bit = _mm256_andnot_si256(is_del, _mm256_or_si256(ge_low, is_tab));
+            let mask = _mm256_movemask_epi8(bit) as u32;
+            if mask != u32::MAX {
+                return end + mask.trailing_ones() as usize;
+            }
+        }
+        return len;
     }
-    pos + super::swar::match_header_value_slice(core::slice::from_raw_parts(
-        ptr.add(pos),
-        len - pos,
-    ))
+    if len >= 16 {
+        let ptr = src.as_ptr();
+        let end = len - 16;
+        let low = _mm_set1_epi8(0x20);
+        let tab = _mm_set1_epi8(0x09);
+        let del = _mm_set1_epi8(0x7f);
+
+        let dat = _mm_loadu_si128(ptr as *const _);
+        let ge_low = _mm_cmpeq_epi8(_mm_max_epu8(dat, low), dat);
+        let is_tab = _mm_cmpeq_epi8(dat, tab);
+        let is_del = _mm_cmpeq_epi8(dat, del);
+        let bit = _mm_andnot_si128(is_del, _mm_or_si128(ge_low, is_tab));
+        let mask = _mm_movemask_epi8(bit) as u16;
+        if mask != u16::MAX {
+            return mask.trailing_ones() as usize;
+        }
+        if len > 16 {
+            if !super::is_header_value_byte(*ptr.add(16)) {
+                return 16;
+            }
+            let dat = _mm_loadu_si128(ptr.add(end) as *const _);
+            let ge_low = _mm_cmpeq_epi8(_mm_max_epu8(dat, low), dat);
+            let is_tab = _mm_cmpeq_epi8(dat, tab);
+            let is_del = _mm_cmpeq_epi8(dat, del);
+            let bit = _mm_andnot_si128(is_del, _mm_or_si128(ge_low, is_tab));
+            let mask = _mm_movemask_epi8(bit) as u16;
+            if mask != u16::MAX {
+                return end + mask.trailing_ones() as usize;
+            }
+        }
+        return len;
+    }
+    super::swar::match_header_value_swar_long(src)
 }
 
 #[allow(dead_code)]
@@ -74,261 +125,266 @@ pub(crate) unsafe fn parse_headers_block<'h>(
     parse_headers_with_matcher::<Avx2HeaderMatcher>(src, out, hdr, st)
 }
 
-#[inline]
+#[inline(never)]
 #[target_feature(enable = "avx2")]
-pub unsafe fn match_header_name_vectored(bytes: &mut Bytes) {
-    #[cfg(target_arch = "x86")]
-    use core::arch::x86::*;
-    #[cfg(target_arch = "x86_64")]
-    use core::arch::x86_64::*;
+pub(crate) unsafe fn match_header_name_long(src: &[u8]) -> usize {
+    let len = src.len();
+    if len >= 32 {
+        let ptr = src.as_ptr();
+        let end = len - 32;
 
-    // see `sse42::match_header_name_char_16_sse`, `vpshufb` works on each
-    // 128-bit lane separately, so the tables are duplicated in both lanes
-    let bitmap = _mm_loadu_si128(crate::utils::TOKEN_NIBBLES.as_ptr() as *const _);
-    let bits = _mm_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128);
+        // see `sse2::match_header_name_long`, `vpshufb` works on each
+        // 128-bit lane separately, so the tables are duplicated in both lanes
+        let bitmap = _mm_loadu_si128(crate::utils::TOKEN_NIBBLES.as_ptr() as *const _);
+        let bits = _mm_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128);
+        let bitmap256 = _mm256_broadcastsi128_si256(bitmap);
+        let bits256 = _mm256_broadcastsi128_si256(bits);
+        let mask_lo = _mm256_set1_epi8(0x8f_u8.cast_signed());
+        let mask_hi = _mm256_set1_epi8(0x0f);
 
-    while bytes.as_ref().len() >= 32 {
-        let bitmap = _mm256_broadcastsi128_si256(bitmap);
-        let bits = _mm256_broadcastsi128_si256(bits);
-        let dat = _mm256_lddqu_si256(bytes.as_ref().as_ptr() as *const _);
-        let rows = _mm256_shuffle_epi8(
-            bitmap,
-            _mm256_and_si256(dat, _mm256_set1_epi8(0x8f_u8.cast_signed())),
-        );
-        let hi = _mm256_and_si256(_mm256_srli_epi16(dat, 4), _mm256_set1_epi8(0x0f));
-        let bit = _mm256_shuffle_epi8(bits, hi);
-        let ok = _mm256_cmpeq_epi8(_mm256_and_si256(rows, bit), bit);
-        let advance = (_mm256_movemask_epi8(ok) as u32).trailing_ones() as usize;
-
-        if advance != 32 {
-            bytes.advance(advance);
-            return;
+        let mut pos = 0;
+        loop {
+            let dat = _mm256_lddqu_si256(ptr.add(pos) as *const _);
+            let rows = _mm256_shuffle_epi8(bitmap256, _mm256_and_si256(dat, mask_lo));
+            let hi = _mm256_and_si256(_mm256_srli_epi16(dat, 4), mask_hi);
+            let bit = _mm256_shuffle_epi8(bits256, hi);
+            let ok = _mm256_cmpeq_epi8(_mm256_and_si256(rows, bit), bit);
+            let mask = _mm256_movemask_epi8(ok) as u32;
+            if mask != u32::MAX {
+                return pos + mask.trailing_ones() as usize;
+            }
+            pos += 32;
+            if pos > end {
+                break;
+            }
         }
-        bytes.advance(32);
+        if pos < len {
+            if !crate::utils::is_header_name_token(*ptr.add(pos)) {
+                return pos;
+            }
+            let dat = _mm256_lddqu_si256(ptr.add(end) as *const _);
+            let rows = _mm256_shuffle_epi8(bitmap256, _mm256_and_si256(dat, mask_lo));
+            let hi = _mm256_and_si256(_mm256_srli_epi16(dat, 4), mask_hi);
+            let bit = _mm256_shuffle_epi8(bits256, hi);
+            let ok = _mm256_cmpeq_epi8(_mm256_and_si256(rows, bit), bit);
+            let mask = _mm256_movemask_epi8(ok) as u32;
+            if mask != u32::MAX {
+                return end + mask.trailing_ones() as usize;
+            }
+        }
+        return len;
     }
 
-    // header names are short, check 16 bytes before falling back to SWAR
-    if bytes.as_ref().len() >= 16 {
-        let dat = _mm_lddqu_si128(bytes.as_ref().as_ptr() as *const _);
-        let rows = _mm_shuffle_epi8(
-            bitmap,
-            _mm_and_si128(dat, _mm_set1_epi8(0x8f_u8.cast_signed())),
-        );
-        let hi = _mm_and_si128(_mm_srli_epi16(dat, 4), _mm_set1_epi8(0x0f));
+    if len >= 16 {
+        let ptr = src.as_ptr();
+        let end = len - 16;
+        let bitmap = _mm_loadu_si128(crate::utils::TOKEN_NIBBLES.as_ptr() as *const _);
+        let bits = _mm_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128);
+        let mask_lo = _mm_set1_epi8(0x8f_u8.cast_signed());
+        let mask_hi = _mm_set1_epi8(0x0f);
+
+        let dat = _mm_loadu_si128(ptr as *const _);
+        let rows = _mm_shuffle_epi8(bitmap, _mm_and_si128(dat, mask_lo));
+        let hi = _mm_and_si128(_mm_srli_epi16(dat, 4), mask_hi);
         let bit = _mm_shuffle_epi8(bits, hi);
         let ok = _mm_cmpeq_epi8(_mm_and_si128(rows, bit), bit);
-        let advance = (_mm_movemask_epi8(ok) as u16).trailing_ones() as usize;
-        bytes.advance(advance);
-
-        if advance != 16 {
-            return;
+        let mask = _mm_movemask_epi8(ok) as u16;
+        if mask != u16::MAX {
+            return mask.trailing_ones() as usize;
         }
+        if len > 16 {
+            if !crate::utils::is_header_name_token(*ptr.add(16)) {
+                return 16;
+            }
+            let dat = _mm_loadu_si128(ptr.add(end) as *const _);
+            let rows = _mm_shuffle_epi8(bitmap, _mm_and_si128(dat, mask_lo));
+            let hi = _mm_and_si128(_mm_srli_epi16(dat, 4), mask_hi);
+            let bit = _mm_shuffle_epi8(bits, hi);
+            let ok = _mm_cmpeq_epi8(_mm_and_si128(rows, bit), bit);
+            let mask = _mm_movemask_epi8(ok) as u16;
+            if mask != u16::MAX {
+                return end + mask.trailing_ones() as usize;
+            }
+        }
+        return len;
     }
-    super::swar::match_header_name_vectored(bytes);
+
+    super::swar::match_header_name_short(src)
 }
 
-#[inline]
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn match_uri_long(src: &[u8]) -> usize {
+    let len = src.len();
+    if len >= 32 {
+        let ptr = src.as_ptr();
+        let end = len - 32;
+        let mut pos = 0;
+        // %x21-%x7e %x80-%xff
+        let del = _mm256_set1_epi8(0x7f);
+        let low = _mm256_set1_epi8(0x21);
+
+        loop {
+            let dat = _mm256_lddqu_si256(ptr.add(pos) as *const _);
+            // unsigned comparison dat >= low
+            let ge_low = _mm256_cmpeq_epi8(_mm256_max_epu8(dat, low), dat);
+            let is_del = _mm256_cmpeq_epi8(dat, del);
+            let bit = _mm256_andnot_si256(is_del, ge_low);
+            let mask = _mm256_movemask_epi8(bit) as u32;
+            if mask != u32::MAX {
+                return pos + mask.trailing_ones() as usize;
+            }
+            pos += 32;
+            if pos > end {
+                break;
+            }
+        }
+        if pos < len {
+            if !super::is_uri_byte(*ptr.add(pos)) {
+                return pos;
+            }
+            let dat = _mm256_lddqu_si256(ptr.add(end) as *const _);
+            let ge_low = _mm256_cmpeq_epi8(_mm256_max_epu8(dat, low), dat);
+            let is_del = _mm256_cmpeq_epi8(dat, del);
+            let bit = _mm256_andnot_si256(is_del, ge_low);
+            let mask = _mm256_movemask_epi8(bit) as u32;
+            if mask != u32::MAX {
+                return end + mask.trailing_ones() as usize;
+            }
+        }
+        return len;
+    }
+    super::swar::match_uri_slice(src)
+}
+
+/// Like [`match_uri_long`], but also stops at bytes `0x80..=0xFF`, and
+/// records the cursor position of the first `?` in `query` if it is `None`.
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn match_uri_ascii_long(
+    src: &[u8],
+    base_pos: usize,
+    query: &mut Option<usize>,
+) -> usize {
+    let len = src.len();
+    if len >= 32 {
+        let ptr = src.as_ptr();
+        let end = len - 32;
+        let mut pos = 0;
+        // Shift valid %x21-%x7e to signed -128..=-35 (`0x80..=0xDD`); every
+        // invalid byte maps to -34..=+127 (`> -35`).
+        let shift = _mm256_set1_epi8(0x5f);
+        let limit = _mm256_set1_epi8(-35);
+
+        if query.is_none() {
+            let q_bound = _mm256_set1_epi8(b'?'.cast_signed());
+            loop {
+                let dat = _mm256_lddqu_si256(ptr.add(pos) as *const _);
+                let invalid = _mm256_cmpgt_epi8(_mm256_add_epi8(dat, shift), limit);
+                let q = _mm256_cmpeq_epi8(dat, q_bound);
+                let stop = _mm256_movemask_epi8(_mm256_or_si256(invalid, q)) as u32;
+
+                if stop == 0 {
+                    pos += 32;
+                    if pos > end {
+                        break;
+                    }
+                    continue;
+                }
+
+                let qmask = _mm256_movemask_epi8(q) as u32;
+                if let Some(n) = super::handle_uri_ascii_stop(base_pos, query, pos, stop, qmask) {
+                    return n;
+                }
+                pos += 32;
+                break;
+            }
+
+            if query.is_none() {
+                if pos < len {
+                    if !super::is_uri_ascii_byte(*ptr.add(pos)) {
+                        return pos;
+                    }
+                    let dat = _mm256_lddqu_si256(ptr.add(end) as *const _);
+                    let invalid = _mm256_cmpgt_epi8(_mm256_add_epi8(dat, shift), limit);
+                    let q = _mm256_cmpeq_epi8(dat, q_bound);
+                    let stop = _mm256_movemask_epi8(_mm256_or_si256(invalid, q)) as u32;
+                    if stop != 0 {
+                        let qmask = _mm256_movemask_epi8(q) as u32;
+                        if let Some(n) =
+                            super::handle_uri_ascii_stop(base_pos, query, end, stop, qmask)
+                        {
+                            return n;
+                        }
+                    }
+                }
+                return len;
+            }
+        }
+
+        if pos <= end {
+            loop {
+                let dat = _mm256_lddqu_si256(ptr.add(pos) as *const _);
+                let invalid = _mm256_cmpgt_epi8(_mm256_add_epi8(dat, shift), limit);
+                let inv = _mm256_movemask_epi8(invalid) as u32;
+                if inv == 0 {
+                    pos += 32;
+                    if pos > end {
+                        break;
+                    }
+                    continue;
+                }
+                return pos + inv.trailing_zeros() as usize;
+            }
+        }
+        if pos < len {
+            if !super::is_uri_ascii_byte(*ptr.add(pos)) {
+                return pos;
+            }
+            let dat = _mm256_lddqu_si256(ptr.add(end) as *const _);
+            let invalid = _mm256_cmpgt_epi8(_mm256_add_epi8(dat, shift), limit);
+            let inv = _mm256_movemask_epi8(invalid) as u32;
+            if inv != 0 {
+                return end + inv.trailing_zeros() as usize;
+            }
+        }
+        return len;
+    }
+
+    super::swar::match_uri_ascii_slice(src, base_pos, query)
+}
+
+#[cfg(test)]
+#[target_feature(enable = "avx2")]
+pub unsafe fn match_header_name_vectored(bytes: &mut Bytes) {
+    bytes.advance(match_header_name_long(bytes.as_ref()));
+}
+
+#[cfg(test)]
 #[target_feature(enable = "avx2")]
 pub unsafe fn match_uri_vectored(bytes: &mut Bytes) {
-    while bytes.as_ref().len() >= 32 {
-        let advance = match_url_char_32_avx(bytes.as_ref());
-
-        if advance != 32 {
-            bytes.advance(advance);
-            return;
-        }
-        bytes.advance(32);
-    }
-    // NOTE: use SWAR for <32B, more efficient than falling back to SSE4.2
-    super::swar::match_uri_vectored(bytes);
+    bytes.advance(match_uri_long(bytes.as_ref()));
 }
 
-/// Like [`match_uri_vectored`], but also stops at bytes `0x80..=0xFF`, and
-/// records the cursor position of the first `?` in `query` if it is `None`.
-#[inline]
+#[cfg(test)]
 #[target_feature(enable = "avx2")]
 pub unsafe fn match_uri_ascii_vectored(bytes: &mut Bytes, query: &mut Option<usize>) {
-    #[cfg(target_arch = "x86")]
-    use core::arch::x86::*;
-    #[cfg(target_arch = "x86_64")]
-    use core::arch::x86_64::*;
-
-    if query.is_none() {
-        while bytes.as_ref().len() >= 32 {
-            // %x21-%x7e, signed comparison rejects %x80-%xff
-            let dat = _mm256_lddqu_si256(bytes.as_ref().as_ptr() as *const _);
-            let low = _mm256_cmpgt_epi8(dat, _mm256_set1_epi8(0x20));
-            let del = _mm256_cmpeq_epi8(dat, _mm256_set1_epi8(0x7f));
-            let q = _mm256_cmpeq_epi8(dat, _mm256_set1_epi8(b'?'.cast_signed()));
-            let stop = _mm256_or_si256(del, q);
-            let res = _mm256_movemask_epi8(_mm256_andnot_si256(stop, low)) as u32;
-
-            if res == u32::MAX {
-                bytes.advance(32);
-                continue;
-            }
-
-            // Every `?` byte is in %x21-%x7e, so `res | qmask` restores the
-            // exact valid-ASCII mask without recomputing `andnot(del, low)`.
-            let qmask = _mm256_movemask_epi8(q) as u32;
-            let valid = res | qmask;
-            let advance = valid.trailing_ones() as usize;
-            if qmask != 0 {
-                let qpos = qmask.trailing_zeros() as usize;
-                if qpos < advance {
-                    *query = Some(bytes.cursor() + qpos);
-                }
-            }
-            bytes.advance(advance);
-            if valid != u32::MAX {
-                return;
-            }
-            break;
-        }
-    }
-
-    if query.is_some() {
-        while bytes.as_ref().len() >= 32 {
-            let dat = _mm256_lddqu_si256(bytes.as_ref().as_ptr() as *const _);
-            let low = _mm256_cmpgt_epi8(dat, _mm256_set1_epi8(0x20));
-            let del = _mm256_cmpeq_epi8(dat, _mm256_set1_epi8(0x7f));
-            let res = _mm256_movemask_epi8(_mm256_andnot_si256(del, low)) as u32;
-            if res == u32::MAX {
-                bytes.advance(32);
-                continue;
-            }
-            bytes.advance(res.trailing_ones() as usize);
-            return;
-        }
-    }
-
-    super::swar::match_uri_ascii_vectored(bytes, query);
+    let n = match_uri_ascii_long(bytes.as_ref(), bytes.cursor(), query);
+    bytes.advance(n);
 }
 
-#[inline(always)]
-#[allow(non_snake_case, overflowing_literals)]
-#[allow(unused)]
-unsafe fn match_url_char_32_avx(buf: &[u8]) -> usize {
-    // NOTE: This check might be not necessary since this function is only used in
-    // `match_uri_vectored` where buffer overflow is taken care of.
-    debug_assert!(buf.len() >= 32);
-
-    #[cfg(target_arch = "x86")]
-    use core::arch::x86::*;
-    #[cfg(target_arch = "x86_64")]
-    use core::arch::x86_64::*;
-
-    // pointer to buffer
-    let ptr = buf.as_ptr();
-
-    // %x21-%x7e %x80-%xff
-    //
-    // Character ranges allowed by this function, can also be interpreted as:
-    // 33 =< (x != 127) =< 255
-    //
-    // Create a vector full of DEL (0x7f) characters.
-    let DEL: __m256i = _mm256_set1_epi8(0x7f);
-    // Create a vector full of exclamation mark (!) (0x21) characters.
-    // Used as lower threshold, characters in URLs cannot be smaller than this.
-    let LOW: __m256i = _mm256_set1_epi8(0x21);
-
-    // Load a chunk of 32 bytes from `ptr` as a vector.
-    // We can check 32 bytes in parallel at most with AVX2 since
-    // YMM registers can only have 256 bits most.
-    let dat = _mm256_lddqu_si256(ptr as *const _);
-
-    // unsigned comparison dat >= LOW
-    //
-    // `_mm256_max_epu8` creates a new vector by comparing vectors `dat` and `LOW`
-    // and picks the max. values from each for all indices.
-    // So if a byte in `dat` is <= 32, it'll be represented as 33
-    // which is the smallest valid character.
-    //
-    // Then, we compare the new vector with `dat` for equality.
-    //
-    // `_mm256_cmpeq_epi8` returns a new vector where;
-    // * matching bytes are set to 0xFF (all bits set),
-    // * nonmatching bytes are set to 0 (no bits set).
-    let low = _mm256_cmpeq_epi8(_mm256_max_epu8(dat, LOW), dat);
-    // Similar to what we did before, but now invalid characters are set to 0xFF.
-    let del = _mm256_cmpeq_epi8(dat, DEL);
-
-    // We glue the both comparisons via `_mm256_andnot_si256`.
-    //
-    // Since the representation of truthiness differ in these comparisons,
-    // we are in need of bitwise NOT to convert valid characters of `del`.
-    let bit = _mm256_andnot_si256(del, low);
-    // This creates a bitmask from the most significant bit of each byte.
-    // Simply, we're converting a vector value to scalar value here.
-    let res = _mm256_movemask_epi8(bit) as u32;
-
-    // Count trailing ones to find the first encountered invalid character.
-    res.trailing_ones() as usize
-}
-
+#[cfg(test)]
 #[target_feature(enable = "avx2")]
 pub unsafe fn match_header_value_vectored(bytes: &mut Bytes) {
-    while bytes.as_ref().len() >= 32 {
-        let advance = match_header_value_char_32_avx(bytes.as_ref());
-
-        if advance != 32 {
-            bytes.advance(advance);
-            return;
-        }
-        bytes.advance(32);
-    }
-    // NOTE: use SWAR for <32B, more efficient than falling back to SSE4.2
-    super::swar::match_header_value_vectored(bytes);
+    bytes.advance(match_header_value_long(bytes.as_ref()));
 }
 
-#[inline(always)]
-#[allow(non_snake_case)]
-#[allow(unused)]
-unsafe fn match_header_value_char_32_avx(buf: &[u8]) -> usize {
-    debug_assert!(buf.len() >= 32);
-
-    #[cfg(target_arch = "x86")]
-    use core::arch::x86::*;
-    #[cfg(target_arch = "x86_64")]
-    use core::arch::x86_64::*;
-
-    let ptr = buf.as_ptr();
-
-    // %x09 %x20-%x7e %x80-%xff
-    // Create a vector full of horizontal tab (\t) (0x09) characters.
-    let TAB: __m256i = _mm256_set1_epi8(0x09);
-    // Create a vector full of DEL (0x7f) characters.
-    let DEL: __m256i = _mm256_set1_epi8(0x7f);
-    // Create a vector full of space (0x20) characters.
-    let LOW: __m256i = _mm256_set1_epi8(0x20);
-
-    // Load a chunk of 32 bytes from `ptr` as a vector.
-    let dat = _mm256_lddqu_si256(ptr as *const _);
-
-    // unsigned comparison dat >= LOW
-    //
-    // Same as what we do in `match_url_char_32_avx`.
-    // This time the lower threshold is set to space character though.
-    let low = _mm256_cmpeq_epi8(_mm256_max_epu8(dat, LOW), dat);
-    // Check if `dat` includes `TAB` characters.
-    let tab = _mm256_cmpeq_epi8(dat, TAB);
-    // Check if `dat` includes `DEL` characters.
-    let del = _mm256_cmpeq_epi8(dat, DEL);
-
-    // Combine all comparisons together, notice that we're also using OR
-    // to connect `low` and `tab` but flip bits of `del`.
-    //
-    // In the end, this is simply:
-    // ~del & (low | tab)
-    let bit = _mm256_andnot_si256(del, _mm256_or_si256(low, tab));
-    // This creates a bitmask from the most significant bit of each byte.
-    // Creates a scalar value from vector value.
-    let res = _mm256_movemask_epi8(bit) as u32;
-
-    // Count trailing ones to find the first encountered invalid character.
-    res.trailing_ones() as usize
-}
-
+/// STATEMENT: The AVX2 URI scanner accepts exactly `URI_MAP` and stops at the
+/// right offset across multi-block buffers.
+///
+/// HOW:
+/// - When AVX2 is supported, verify every byte `0..=255` at offset 26 of a
+///   32-byte buffer and check stop offsets across a 100-byte buffer.
 #[test]
 fn avx2_code_matches_uri_chars_table() {
     if !is_x86_feature_detected!("avx2") {
@@ -346,9 +402,16 @@ fn avx2_code_matches_uri_chars_table() {
                 "byte_is_allowed({b:?}) should be {allowed:?}"
             );
         }
+        check_multiblock(match_uri_vectored, b' ');
     }
 }
 
+/// STATEMENT: The AVX2 header-value scanner accepts exactly `HEADER_VALUE_MAP`
+/// and stops at the right offset across multi-block buffers.
+///
+/// HOW:
+/// - When AVX2 is supported, verify every byte `0..=255` at offset 26 of a
+///   32-byte buffer and check stop offsets across a 100-byte buffer.
 #[test]
 fn avx2_code_matches_header_value_chars_table() {
     if !is_x86_feature_detected!("avx2") {
@@ -366,9 +429,17 @@ fn avx2_code_matches_header_value_chars_table() {
                 "byte_is_allowed({b:?}) should be {allowed:?}"
             );
         }
+        check_multiblock(match_header_value_vectored, b'\r');
     }
 }
 
+/// STATEMENT: The AVX2 header-name scanner accepts exactly `TOKEN_MAP` across
+/// 32-byte, 16-byte, and multi-block buffers.
+///
+/// HOW:
+/// - When AVX2 is supported, verify every byte `0..=255` on both a 32-byte
+///   buffer and a 20-byte buffer (hitting the 16-byte step), and check stop
+///   offsets across a 100-byte buffer.
 #[test]
 fn avx2_code_matches_header_name_chars_table() {
     if !is_x86_feature_detected!("avx2") {
@@ -392,7 +463,25 @@ fn avx2_code_matches_header_name_chars_table() {
                 "byte_is_allowed_16({b:?}) should be {allowed:?}"
             );
         }
+        check_multiblock(match_header_name_vectored, b':');
     }
+}
+
+#[cfg(test)]
+unsafe fn check_multiblock(f: unsafe fn(bytes: &mut Bytes<'_, '_>), stop: u8) {
+    for pos in [0, 15, 16, 31, 32, 47, 63, 64, 79, 95, 99] {
+        let mut buf = [b'_'; 100];
+        buf[pos] = stop;
+        let mut st = crate::State::default();
+        let mut bytes = Bytes::new(&buf, &mut st);
+        f(&mut bytes);
+        assert_eq!(bytes.cursor(), pos, "multiblock stop at {pos}");
+    }
+    let buf = [b'_'; 100];
+    let mut st = crate::State::default();
+    let mut bytes = Bytes::new(&buf, &mut st);
+    f(&mut bytes);
+    assert_eq!(bytes.cursor(), buf.len(), "multiblock all-valid");
 }
 
 #[cfg(test)]

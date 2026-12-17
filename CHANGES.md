@@ -2,6 +2,17 @@
 
 ## [2.5.0] - 2026-12-17 (Unreleased)
 
+* Remove loop-carried bit-scan dependencies in SSE2, AVX2, and NEON vectored
+  scanners, unify NEON matchers on `nibble_mask` and `TOKEN_NIBBLES`, collapse
+  ASCII URI range checks to 2 vector ops (with 1 mask extraction per 16-byte
+  block on NEON), and add a 16-byte SWAR prefix fast path to NEON header-name
+  matching
+
+* Lower x86 16-byte SIMD scanners from SSE4.2 to SSE2 (SSSE3 for vectorized
+  header names), enabling SSE2 in `no_std` x86_64 builds, keeping runtime AVX2
+  dispatch active on `x86-64-v2` / `+sse4.2` `std` builds, and using SSE2 for
+  16–31 byte header-value tails on AVX2 CPUs
+
 * Fix subtraction underflow panic and incomplete `Header`/`State` validation in
   `Header::parse_with_state` and `parse_headers_with_state` on crafted `State`
   inputs

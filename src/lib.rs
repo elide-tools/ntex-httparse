@@ -1071,7 +1071,7 @@ mod tests {
     }
 
     req! {
-        // test the sse42 parsing
+        // test the sse2 parsing
         test_request_header_value_htab_med,
         b"GET / HTTP/1.1\r\nUser-Agent: 1234567890some\tagent\r\n\r\n",
         |len, method, path, version, headers, eof| {

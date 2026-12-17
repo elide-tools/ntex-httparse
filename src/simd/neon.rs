@@ -92,200 +92,192 @@ pub(crate) fn parse_headers_block<'h>(
     unsafe { parse_headers_with_matcher::<NeonHeaderMatcher>(src, out, hdr, st) }
 }
 
-#[inline]
+#[inline(always)]
 pub fn match_header_name_vectored(bytes: &mut Bytes) {
-    while bytes.as_ref().len() >= 16 {
-        // SAFETY: ensured that there are at least 16 bytes remaining
-        unsafe {
-            let advance = match_header_name_char_16_neon(bytes.as_ref().as_ptr());
-            bytes.advance(advance);
+    if super::swar::match_header_name_prefix::<16>(bytes) {
+        // SAFETY: module is compiled only on aarch64 with neon target_feature.
+        let n = unsafe { match_header_name_neon(bytes.as_ref()) };
+        bytes.advance(n);
+    }
+}
 
-            if advance != 16 {
-                return;
+#[inline(never)]
+unsafe fn match_header_name_neon(src: &[u8]) -> usize {
+    let len = src.len();
+    let mut pos = 0;
+    if len >= 16 {
+        let ptr = src.as_ptr();
+        let end = len - 16;
+        let bitmap = vld1q_u8(crate::utils::TOKEN_NIBBLES.as_ptr());
+        const BITMASK_LOOKUP: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+        let bitmask_lookup = vld1q_u8(BITMASK_LOOKUP.as_ptr());
+        let mask_lo = vdupq_n_u8(0x8F);
+
+        loop {
+            let input = vld1q_u8(ptr.add(pos));
+            // Low nibble selects a bitmap row (`vqtbl1q_u8` returns 0 for
+            // indices >= 16, so bytes >= 0x80 with bit 7 kept yield row 0).
+            // High nibble selects the single bit to test via `vtstq_u8`.
+            let row = vqtbl1q_u8(bitmap, vandq_u8(input, mask_lo));
+            let bit = vqtbl1q_u8(bitmask_lookup, vshrq_n_u8::<4>(input));
+            let valid = nibble_mask(vtstq_u8(row, bit));
+            if valid != u64::MAX {
+                return pos + first_nibble_pos(!valid);
+            }
+            pos += 16;
+            if pos > end {
+                break;
             }
         }
     }
-    super::swar::match_header_name_vectored(bytes);
+    pos + super::swar::match_header_name_slice(src.get_unchecked(pos..))
 }
 
-#[inline]
+#[inline(always)]
 pub fn match_header_value_vectored(bytes: &mut Bytes) {
-    while bytes.as_ref().len() >= 16 {
-        // SAFETY: ensured that there are at least 16 bytes remaining
+    let src = bytes.as_ref();
+    let len = src.len();
+    let mut pos = 0;
+    if len >= 16 {
+        let ptr = src.as_ptr();
+        let end = len - 16;
+        // SAFETY: module is compiled only on aarch64 with neon; loop runs while `pos <= len - 16`.
         unsafe {
-            let advance = match_header_value_char_16_neon(bytes.as_ref().as_ptr());
-            bytes.advance(advance);
-
-            if advance != 16 {
-                return;
+            let low = vdupq_n_u8(0x20);
+            let tab = vdupq_n_u8(0x09);
+            let del = vdupq_n_u8(0x7F);
+            loop {
+                let input = vld1q_u8(ptr.add(pos));
+                // Invalid header value bytes: (b < 0x20 && b != 0x09) || b == 0x7F.
+                let invalid = vorrq_u8(
+                    vbicq_u8(vcltq_u8(input, low), vceqq_u8(input, tab)),
+                    vceqq_u8(input, del),
+                );
+                let inv = nibble_mask(invalid);
+                if inv != 0 {
+                    bytes.advance(pos + first_nibble_pos(inv));
+                    return;
+                }
+                pos += 16;
+                if pos > end {
+                    break;
+                }
             }
         }
     }
-    super::swar::match_header_value_vectored(bytes);
+    // SAFETY: `pos <= len`.
+    let tail = unsafe { src.get_unchecked(pos..) };
+    bytes.advance(pos + super::swar::match_header_value_slice(tail));
 }
 
-#[inline]
+#[inline(always)]
 pub fn match_uri_vectored(bytes: &mut Bytes) {
-    while bytes.as_ref().len() >= 16 {
-        // SAFETY: ensured that there are at least 16 bytes remaining
+    let src = bytes.as_ref();
+    let len = src.len();
+    let mut pos = 0;
+    if len >= 16 {
+        let ptr = src.as_ptr();
+        let end = len - 16;
+        // SAFETY: module is compiled only on aarch64 with neon; loop runs while `pos <= len - 16`.
         unsafe {
-            let advance = match_url_char_16_neon(bytes.as_ref().as_ptr());
-            bytes.advance(advance);
-
-            if advance != 16 {
-                return;
+            let low = vdupq_n_u8(b'!');
+            let del = vdupq_n_u8(0x7F);
+            loop {
+                let input = vld1q_u8(ptr.add(pos));
+                // Invalid URI bytes: b < b'!' || b == 0x7F.
+                let invalid = vorrq_u8(vcltq_u8(input, low), vceqq_u8(input, del));
+                let inv = nibble_mask(invalid);
+                if inv != 0 {
+                    bytes.advance(pos + first_nibble_pos(inv));
+                    return;
+                }
+                pos += 16;
+                if pos > end {
+                    break;
+                }
             }
         }
     }
-    super::swar::match_uri_vectored(bytes);
+    // SAFETY: `pos <= len`.
+    bytes.advance(pos + super::swar::match_uri_slice(unsafe { src.get_unchecked(pos..) }));
 }
 
 /// Like [`match_uri_vectored`], but also stops at bytes `0x80..=0xFF`, and
 /// records the cursor position of the first `?` in `query` if it is `None`.
-#[inline]
+#[inline(always)]
 pub fn match_uri_ascii_vectored(bytes: &mut Bytes, query: &mut Option<usize>) {
-    if query.is_none() {
-        while bytes.as_ref().len() >= 16 {
-            // SAFETY: ensured that there are at least 16 bytes remaining
-            unsafe {
-                let input = vld1q_u8(bytes.as_ref().as_ptr());
-                // Invalid ASCII URI bytes: outside %x21-%x7e.
-                let invalid = vorrq_u8(
-                    vcleq_u8(input, vdupq_n_u8(0x20)),
-                    vcgeq_u8(input, vdupq_n_u8(0x7F)),
-                );
-                let q = vceqq_u8(input, vdupq_n_u8(b'?'));
-                let inv_nib = nibble_mask(invalid);
-                let q_nib = nibble_mask(q);
-                if inv_nib == 0 {
-                    if q_nib == 0 {
-                        bytes.advance(16);
+    let src = bytes.as_ref();
+    let len = src.len();
+    let base_pos = bytes.cursor();
+    let mut pos = 0;
+    if len >= 16 {
+        let ptr = src.as_ptr();
+        let end = len - 16;
+        // SAFETY: module is compiled only on aarch64 with neon; loops run while `pos <= len - 16`.
+        unsafe {
+            // Map valid %x21-%x7e to 0x00..=0x5D via wrapping subtraction;
+            // every invalid byte wraps to >= 0x5E.
+            let min = vdupq_n_u8(0x21);
+            let span = vdupq_n_u8(0x5E);
+
+            if query.is_none() {
+                let q_vec = vdupq_n_u8(b'?');
+                loop {
+                    let input = vld1q_u8(ptr.add(pos));
+                    let invalid = vcgeq_u8(vsubq_u8(input, min), span);
+                    let q = vceqq_u8(input, q_vec);
+                    let stop = nibble_mask(vorrq_u8(invalid, q));
+                    if stop == 0 {
+                        pos += 16;
+                        if pos > end {
+                            break;
+                        }
                         continue;
                     }
-                    *query = Some(bytes.cursor() + first_nibble_pos(q_nib));
-                    bytes.advance(16);
-                    break;
-                }
-                let advance = first_nibble_pos(inv_nib);
-                if q_nib != 0 {
-                    let qpos = first_nibble_pos(q_nib);
-                    if qpos < advance {
-                        *query = Some(bytes.cursor() + qpos);
+
+                    // `?` (0x3F) is strictly within %x21-%x7e, so `invalid`
+                    // and `q` are disjoint and `stop ^ q_nib == nibble_mask(invalid)`.
+                    let q_nib = nibble_mask(q);
+                    let inv_nib = stop ^ q_nib;
+                    if inv_nib == 0 {
+                        *query = Some(base_pos + pos + first_nibble_pos(q_nib));
+                        pos += 16;
+                        break;
                     }
+                    let advance = first_nibble_pos(inv_nib);
+                    if q_nib != 0 {
+                        let qpos = first_nibble_pos(q_nib);
+                        if qpos < advance {
+                            *query = Some(base_pos + pos + qpos);
+                        }
+                    }
+                    bytes.advance(pos + advance);
+                    return;
                 }
-                bytes.advance(advance);
-                return;
             }
-        }
-    }
 
-    if query.is_some() {
-        while bytes.as_ref().len() >= 16 {
-            // SAFETY: ensured that there are at least 16 bytes remaining
-            unsafe {
-                let input = vld1q_u8(bytes.as_ref().as_ptr());
-                let invalid = vorrq_u8(
-                    vcleq_u8(input, vdupq_n_u8(0x20)),
-                    vcgeq_u8(input, vdupq_n_u8(0x7F)),
-                );
-                let inv_nib = nibble_mask(invalid);
-                if inv_nib == 0 {
-                    bytes.advance(16);
-                    continue;
+            if query.is_some() && pos <= end {
+                loop {
+                    let input = vld1q_u8(ptr.add(pos));
+                    let invalid = vcgeq_u8(vsubq_u8(input, min), span);
+                    let inv_nib = nibble_mask(invalid);
+                    if inv_nib == 0 {
+                        pos += 16;
+                        if pos > end {
+                            break;
+                        }
+                        continue;
+                    }
+                    bytes.advance(pos + first_nibble_pos(inv_nib));
+                    return;
                 }
-                bytes.advance(first_nibble_pos(inv_nib));
-                return;
             }
         }
     }
 
-    super::swar::match_uri_ascii_vectored(bytes, query);
-}
-
-const fn bit_set(x: u8) -> bool {
-    // Validates if a byte is a valid header name character
-    // https://tools.ietf.org/html/rfc7230#section-3.2.6
-    matches!(x, b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~')
-}
-
-// A 256-bit bitmap, split into two halves
-// lower half contains bits whose higher nibble is <= 7
-// higher half contains bits whose higher nibble is >= 8
-const fn build_bitmap() -> ([u8; 16], [u8; 16]) {
-    let mut bitmap_0_7 = [0u8; 16]; // 0x00..0x7F
-    let mut bitmap_8_15 = [0u8; 16]; // 0x80..0xFF
-    let mut i = 0;
-    while i < 256 {
-        if bit_set(i as u8) {
-            // Nibbles
-            let (lo, hi) = (i & 0x0F, i >> 4);
-            if i < 128 {
-                bitmap_0_7[lo] |= 1 << hi;
-            } else {
-                bitmap_8_15[lo] |= 1 << hi;
-            }
-        }
-        i += 1;
-    }
-    (bitmap_0_7, bitmap_8_15)
-}
-
-const BITMAPS: ([u8; 16], [u8; 16]) = build_bitmap();
-
-// NOTE: adapted from 256-bit version, with upper 128-bit ops commented out
-#[inline]
-unsafe fn match_header_name_char_16_neon(ptr: *const u8) -> usize {
-    let bitmaps = BITMAPS;
-    // NOTE: ideally compile-time constants
-    let (bitmap_0_7, _bitmap_8_15) = bitmaps;
-    let bitmap_0_7 = vld1q_u8(bitmap_0_7.as_ptr());
-    // let bitmap_8_15 = vld1q_u8(bitmap_8_15.as_ptr());
-
-    // Initialize the bitmask_lookup.
-    const BITMASK_LOOKUP_DATA: [u8; 16] =
-        [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
-    let bitmask_lookup = vld1q_u8(BITMASK_LOOKUP_DATA.as_ptr());
-
-    // Load 16 input bytes.
-    let input = vld1q_u8(ptr);
-
-    // Extract indices for row_0_7.
-    let indices_0_7 = vandq_u8(input, vdupq_n_u8(0x8F)); // 0b1000_1111;
-
-    // Extract indices for row_8_15.
-    // let msb = vandq_u8(input, vdupq_n_u8(0x80));
-    // let indices_8_15 = veorq_u8(indices_0_7, msb);
-
-    // Fetch row_0_7 and row_8_15.
-    let row_0_7 = vqtbl1q_u8(bitmap_0_7, indices_0_7);
-    // let row_8_15 = vqtbl1q_u8(bitmap_8_15, indices_8_15);
-
-    // Calculate a bitmask, i.e. (1 << hi_nibble % 8).
-    let bitmask = vqtbl1q_u8(bitmask_lookup, vshrq_n_u8(input, 4));
-
-    // Choose rows halves depending on higher nibbles.
-    // let bitsets = vorrq_u8(row_0_7, row_8_15);
-    let bitsets = row_0_7;
-
-    // Finally check which bytes belong to the set.
-    let tmp = vandq_u8(bitsets, bitmask);
-    let result = vceqq_u8(tmp, bitmask);
-
-    offsetz(result) as usize
-}
-
-#[inline]
-unsafe fn match_url_char_16_neon(ptr: *const u8) -> usize {
-    let input = vld1q_u8(ptr);
-
-    // Check that b'!' <= and b != 127
-    let result = vcleq_u8(vdupq_n_u8(b'!'), input);
-
-    // Disallow del
-    let del = vceqq_u8(input, vdupq_n_u8(0x7F));
-    let result = vbicq_u8(result, del);
-
-    offsetz(result) as usize
+    // SAFETY: `pos <= len`.
+    let tail = unsafe { src.get_unchecked(pos..) };
+    bytes.advance(pos + super::swar::match_uri_ascii_slice(tail, base_pos + pos, query));
 }
 
 #[inline]
@@ -307,59 +299,13 @@ fn first_nibble_pos(nib: u64) -> usize {
     (bits >> 2) as usize
 }
 
-#[inline]
-unsafe fn match_header_value_char_16_neon(ptr: *const u8) -> usize {
-    let input = vld1q_u8(ptr);
-
-    // Check that b' ' <= and b != 127 or b == 9
-    let result = vcleq_u8(vdupq_n_u8(b' '), input);
-
-    // Allow tab
-    let tab = vceqq_u8(input, vdupq_n_u8(0x09));
-    let result = vorrq_u8(result, tab);
-
-    // Disallow del
-    let del = vceqq_u8(input, vdupq_n_u8(0x7F));
-    let result = vbicq_u8(result, del);
-
-    offsetz(result) as usize
-}
-
-#[inline]
-unsafe fn offsetz(x: uint8x16_t) -> u32 {
-    // NOT the vector since it's faster to operate with zeros instead
-    offsetnz(vmvnq_u8(x))
-}
-
-#[inline]
-unsafe fn offsetnz(x: uint8x16_t) -> u32 {
-    // Extract two u64
-    let x = vreinterpretq_u64_u8(x);
-    // Extract to general purpose registers to perform clz
-    let low: u64 = vgetq_lane_u64::<0>(x);
-    let high: u64 = vgetq_lane_u64::<1>(x);
-
-    #[inline]
-    fn clz(x: u64) -> u32 {
-        // perf: rust will unroll this loop
-        // and it's much faster than rbit + clz so voila
-        for (i, b) in x.to_ne_bytes().iter().copied().enumerate() {
-            if b != 0 {
-                return i as u32;
-            }
-        }
-        8 // Technically not reachable since zero-guarded
-    }
-
-    if low != 0 {
-        clz(low)
-    } else if high != 0 {
-        8 + clz(high)
-    } else {
-        16
-    }
-}
-
+/// STATEMENT: The NEON URI scanner accepts exactly `URI_MAP` and stops at the
+/// right offset across multi-block buffers.
+///
+/// HOW:
+/// - Check every byte `0..=255` at offset 10 of a 16-byte buffer.
+/// - Check stop offsets across a 50-byte buffer (spanning multiple 16B blocks
+///   plus tail) and an all-valid 50-byte buffer.
 #[test]
 fn neon_code_matches_uri_chars_table() {
     #[allow(clippy::undocumented_unsafe_blocks)]
@@ -373,9 +319,17 @@ fn neon_code_matches_uri_chars_table() {
                 "byte_is_allowed({b:?}) should be {allowed:?}"
             );
         }
+        check_multiblock(match_uri_vectored, b' ');
     }
 }
 
+/// STATEMENT: The NEON header-value scanner accepts exactly `HEADER_VALUE_MAP`
+/// and stops at the right offset across multi-block buffers.
+///
+/// HOW:
+/// - Check every byte `0..=255` at offset 10 of a 16-byte buffer.
+/// - Check stop offsets across a 50-byte buffer (spanning multiple 16B blocks
+///   plus tail) and an all-valid 50-byte buffer.
 #[test]
 fn neon_code_matches_header_value_chars_table() {
     #[allow(clippy::undocumented_unsafe_blocks)]
@@ -389,23 +343,56 @@ fn neon_code_matches_header_value_chars_table() {
                 "byte_is_allowed({b:?}) should be {allowed:?}"
             );
         }
+        check_multiblock(match_header_value_vectored, b'\r');
     }
 }
 
+/// STATEMENT: Both the NEON header-name loop (`match_header_name_neon`) and
+/// the SWAR-prefixed `match_header_name_vectored` accept exactly `TOKEN_MAP`
+/// across single-block and multi-block buffers.
+///
+/// HOW:
+/// - Check every byte `0..=255` directly through `match_header_name_neon` on a
+///   16-byte buffer so the SWAR prefix cannot mask NEON regressions.
+/// - Check `match_header_name_vectored` across a 50-byte buffer covering the
+///   SWAR prefix (`< 16`), NEON blocks (`16..48`), and SWAR tail (`48..50`).
 #[test]
 fn neon_code_matches_header_name_chars_table() {
+    unsafe fn match_header_name_neon_bytes(bytes: &mut Bytes<'_, '_>) {
+        // SAFETY: test runs on aarch64 with neon target_feature.
+        unsafe { bytes.advance(match_header_name_neon(bytes.as_ref())) };
+    }
+
     #[allow(clippy::undocumented_unsafe_blocks)]
     unsafe {
-        assert!(byte_is_allowed(b'_', match_header_name_vectored));
+        assert!(byte_is_allowed(b'_', match_header_name_neon_bytes));
 
         for (b, allowed) in crate::utils::TOKEN_MAP.iter().copied().enumerate() {
             assert_eq!(
-                byte_is_allowed(b as u8, match_header_name_vectored),
+                byte_is_allowed(b as u8, match_header_name_neon_bytes),
                 allowed,
                 "byte_is_allowed({b:?}) should be {allowed:?}"
             );
         }
+        check_multiblock(match_header_name_vectored, b':');
     }
+}
+
+#[cfg(test)]
+unsafe fn check_multiblock(f: unsafe fn(bytes: &mut Bytes<'_, '_>), stop: u8) {
+    for pos in [0, 10, 15, 16, 26, 31, 32, 47, 49] {
+        let mut buf = [b'_'; 50];
+        buf[pos] = stop;
+        let mut st = crate::State::default();
+        let mut bytes = Bytes::new(&buf, &mut st);
+        f(&mut bytes);
+        assert_eq!(bytes.cursor(), pos, "multiblock stop at {pos}");
+    }
+    let buf = [b'_'; 50];
+    let mut st = crate::State::default();
+    let mut bytes = Bytes::new(&buf, &mut st);
+    f(&mut bytes);
+    assert_eq!(bytes.cursor(), buf.len(), "multiblock all-valid");
 }
 
 #[cfg(test)]

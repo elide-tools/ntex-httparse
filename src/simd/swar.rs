@@ -75,10 +75,10 @@ pub(crate) fn match_header_name_slice(src: &[u8]) -> usize {
     pos
 }
 
-/// Returns the non-zero byte-lane mask of invalid (or HTAB) bytes in one
-/// `BLOCK_SIZE` word at `ptr`.
+/// Returns `(word, mask)` for one `BLOCK_SIZE` word at `ptr`, where `mask` has
+/// bit 7 set in every byte lane that is invalid or HTAB (`0x09`).
 #[inline(always)]
-unsafe fn header_value_word_mask(ptr: *const u8) -> usize {
+unsafe fn header_value_word_mask(ptr: *const u8) -> (usize, usize) {
     const BM: usize = uniform_block(0x20);
     const ONE: usize = uniform_block(0x01);
     const DEL: usize = uniform_block(0x7f);
@@ -89,7 +89,7 @@ unsafe fn header_value_word_mask(ptr: *const u8) -> usize {
     let lt = x.wrapping_sub(BM) & !x;
     let xor_del = x ^ DEL;
     let eq_del = xor_del.wrapping_sub(ONE) & !xor_del;
-    (lt | eq_del) & M128
+    (x, (lt | eq_del) & M128)
 }
 
 /// Returns the number of leading header-value token bytes in `src` using
@@ -104,15 +104,15 @@ pub(crate) fn match_header_value_slice(src: &[u8]) -> usize {
     'outer: loop {
         while pos + BLOCK_SIZE <= len {
             // SAFETY: `pos + BLOCK_SIZE <= len`.
-            let mask = unsafe { header_value_word_mask(ptr.add(pos)) };
+            let (x, mask) = unsafe { header_value_word_mask(ptr.add(pos)) };
             if mask == 0 {
                 pos += BLOCK_SIZE;
                 continue;
             }
-            pos += first_byte_pos(mask);
+            let p = first_byte_pos(mask);
+            pos += p;
             // `x < 0x20` also triggers on HTAB (`0x09`), which is valid in header values.
-            // SAFETY: `pos < len` because `first_byte_pos(mask) < BLOCK_SIZE`.
-            if unsafe { *ptr.add(pos) } == b'\t' {
+            if ((x >> (p * 8)) as u8) == b'\t' {
                 pos += 1;
                 continue 'outer;
             }
@@ -141,7 +141,7 @@ pub(crate) fn match_header_value_swar_long(src: &[u8]) -> usize {
 
 /// Fast inline prefix (up to two `BLOCK_SIZE` words) for x86/x86-64 header
 /// values, handing longer values to an out-of-line scanner (`long`: AVX2,
-/// SSE4.2, or hoisted-constant SWAR). Short requests never execute SIMD
+/// SSE2, or hoisted-constant SWAR). Short requests never execute SIMD
 /// setup, `vzeroupper`, or runtime feature checks.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[allow(dead_code)]
@@ -154,200 +154,294 @@ pub(crate) unsafe fn match_header_value_x86_prefix(
     let ptr = src.as_ptr();
     let mut pos = 0usize;
 
-    if len >= BLOCK_SIZE {
-        // SAFETY: `BLOCK_SIZE <= len`.
-        let mask = header_value_word_mask(ptr);
-        if mask != 0 {
-            let p = first_byte_pos(mask);
-            // SAFETY: `p < BLOCK_SIZE <= len`.
-            if *ptr.add(p) == b'\t' {
-                return p + 1 + long(&src[p + 1..]);
-            }
-            return p;
-        }
-        pos = BLOCK_SIZE;
-        if pos + BLOCK_SIZE <= len {
-            // SAFETY: `pos + BLOCK_SIZE <= len`.
-            let mask = header_value_word_mask(ptr.add(pos));
+    let long_from = 'prefix: {
+        if len >= BLOCK_SIZE {
+            // SAFETY: `BLOCK_SIZE <= len`.
+            let (x, mask) = header_value_word_mask(ptr);
             if mask != 0 {
-                let p = pos + first_byte_pos(mask);
-                // SAFETY: `p < pos + BLOCK_SIZE <= len`.
+                // Fast exit for 1-byte values (e.g. `a: b\r\n`) where `\r` is at
+                // byte 0 after the caller already consumed the first value byte.
+                if (mask & 0x80) != 0 {
+                    if x as u8 == b'\t' {
+                        break 'prefix 1;
+                    }
+                    return 0;
+                }
+                let p = first_byte_pos(mask);
                 if *ptr.add(p) == b'\t' {
-                    return p + 1 + long(&src[p + 1..]);
+                    break 'prefix p + 1;
                 }
                 return p;
             }
-            pos += BLOCK_SIZE;
-            if pos < len {
-                // Catch exact-16-byte values (e.g. `application/json\r\n`) before
-                // paying an out-of-line call / SIMD transition.
-                if !utils::is_header_value_token(*ptr.add(pos)) {
-                    return pos;
+            pos = BLOCK_SIZE;
+            if pos + BLOCK_SIZE <= len {
+                // SAFETY: `pos + BLOCK_SIZE <= len`.
+                let (_, mask) = header_value_word_mask(ptr.add(pos));
+                if mask != 0 {
+                    let p = first_byte_pos(mask);
+                    if *ptr.add(pos + p) == b'\t' {
+                        break 'prefix pos + p + 1;
+                    }
+                    return pos + p;
                 }
-                if pos + BLOCK_SIZE <= len {
-                    return pos + long(&src[pos..]);
+                pos += BLOCK_SIZE;
+                if pos + 16 <= len {
+                    // Catch exact-16-byte values (e.g. `Host: www.kittyhell.com\r\n`)
+                    // before paying an out-of-line call / SIMD transition.
+                    if !super::is_header_value_byte(*ptr.add(pos)) {
+                        return pos;
+                    }
+                    break 'prefix pos;
                 }
-                pos += 1;
             }
         }
-    }
-    while pos < len {
-        // SAFETY: `pos < len`.
-        if !utils::is_header_value_token(*ptr.add(pos)) {
-            return pos;
+        while pos < len {
+            // SAFETY: `pos < len`.
+            if !super::is_header_value_byte(*ptr.add(pos)) {
+                return pos;
+            }
+            pos += 1;
         }
-        pos += 1;
-    }
-    pos
+        return pos;
+    };
+    long_from + long(src.get_unchecked(long_from..))
 }
 
 // Adapt block-size to match native register size, i.e: 32bit => 4, 64bit => 8
 const BLOCK_SIZE: usize = core::mem::size_of::<usize>();
 type ByteBlock = [u8; BLOCK_SIZE];
 
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) fn match_uri_slice(src: &[u8]) -> usize {
+    let len = src.len();
+    if len >= BLOCK_SIZE {
+        return match_uri_swar_long(src);
+    }
+    let ptr = src.as_ptr();
+    let mut pos = 0;
+    while pos < len {
+        // SAFETY: `pos < len`.
+        if !utils::is_uri_token(unsafe { *ptr.add(pos) }) {
+            break;
+        }
+        pos += 1;
+    }
+    pos
+}
+
+#[allow(dead_code)]
 #[inline]
 pub fn match_uri_vectored(bytes: &mut Bytes) {
-    loop {
-        if let Some(bytes8) = bytes.peek_n::<BLOCK_SIZE>() {
-            let n = match_uri_char_8_swar(bytes8);
-            // using peek_n to retrieve the bytes ensures that there are at least n more bytes
-            // in `bytes`, so calling `advance(n)` is safe.
-            bytes.advance(n);
-            if n == BLOCK_SIZE {
-                continue;
-            }
+    bytes.advance(match_uri_slice(bytes.as_ref()));
+}
+
+#[cfg_attr(
+    all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        not(httparse_disable_simd),
+    ),
+    inline(never)
+)]
+#[cfg_attr(
+    not(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        not(httparse_disable_simd),
+    )),
+    inline
+)]
+fn match_uri_swar_long(src: &[u8]) -> usize {
+    let len = src.len();
+    let ptr = src.as_ptr();
+    let mut pos = 0;
+    while pos + BLOCK_SIZE <= len {
+        // SAFETY: `pos + BLOCK_SIZE <= len`.
+        let bytes8 = unsafe { ptr.add(pos).cast::<ByteBlock>().read_unaligned() };
+        let n = match_uri_char_8_swar(bytes8);
+        pos += n;
+        if n != BLOCK_SIZE {
+            return pos;
         }
-        if let Some(b) = bytes.peek()
-            && utils::is_uri_token(b)
-        {
-            // using peek to retrieve the byte ensures that there is at least 1 more byte
-            // in bytes, so calling advance is safe.
-            bytes.advance(1);
-            continue;
-        }
-        break;
     }
+    while pos < len {
+        // SAFETY: `pos < len`.
+        if !utils::is_uri_token(unsafe { *ptr.add(pos) }) {
+            break;
+        }
+        pos += 1;
+    }
+    pos
+}
+
+/// Like [`match_uri_slice`], but also stops at bytes `0x80..=0xFF`, and
+/// records the cursor position of the first `?` in `query` if it is `None`.
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) fn match_uri_ascii_slice(
+    src: &[u8],
+    base_pos: usize,
+    query: &mut Option<usize>,
+) -> usize {
+    if src.len() >= BLOCK_SIZE {
+        return match_uri_ascii_swar_long(src, base_pos, query);
+    }
+    match_uri_ascii_tail(src, base_pos, query)
 }
 
 /// Like [`match_uri_vectored`], but also stops at bytes `0x80..=0xFF`, and
 /// records the cursor position of the first `?` in `query` if it is `None`.
+#[allow(dead_code)]
 #[inline]
 pub fn match_uri_ascii_vectored(bytes: &mut Bytes, query: &mut Option<usize>) {
+    let n = match_uri_ascii_slice(bytes.as_ref(), bytes.cursor(), query);
+    bytes.advance(n);
+}
+
+#[cfg_attr(
+    all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        not(httparse_disable_simd),
+    ),
+    inline(never)
+)]
+#[cfg_attr(
+    not(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        not(httparse_disable_simd),
+    )),
+    inline
+)]
+fn match_uri_ascii_swar_long(src: &[u8], base_pos: usize, query: &mut Option<usize>) -> usize {
     const M128: usize = uniform_block(128);
+    let len = src.len();
+    let ptr = src.as_ptr();
+    let mut pos = 0;
 
     if query.is_none() {
         loop {
-            let Some(bytes8) = bytes.peek_n::<BLOCK_SIZE>() else {
-                match_uri_ascii_tail(bytes, query);
-                return;
-            };
+            if pos + BLOCK_SIZE > len {
+                // SAFETY: `pos <= len`.
+                return pos
+                    + match_uri_ascii_tail(
+                        unsafe { src.get_unchecked(pos..) },
+                        base_pos + pos,
+                        query,
+                    );
+            }
+            // SAFETY: `pos + BLOCK_SIZE <= len`.
+            let bytes8 = unsafe { ptr.add(pos).cast::<ByteBlock>().read_unaligned() };
             let (inv_raw, q_raw) = match_uri_ascii_masks_8_swar(bytes8);
             if ((inv_raw | q_raw) & M128) == 0 {
-                // using peek_n to retrieve the bytes ensures that there are at least
-                // BLOCK_SIZE more bytes in `bytes`, so calling `advance` is safe.
-                bytes.advance(BLOCK_SIZE);
+                pos += BLOCK_SIZE;
                 continue;
             }
             let inv_mask = inv_raw & M128;
             let q_mask = q_raw & M128;
             if inv_mask == 0 {
-                *query = Some(bytes.cursor() + first_byte_pos(q_mask));
-                bytes.advance(BLOCK_SIZE);
+                *query = Some(base_pos + pos + first_byte_pos(q_mask));
+                pos += BLOCK_SIZE;
                 break;
             }
             let n = first_byte_pos(inv_mask);
             if q_mask != 0 {
                 let q = first_byte_pos(q_mask);
                 if q < n {
-                    *query = Some(bytes.cursor() + q);
+                    *query = Some(base_pos + pos + q);
                 }
             }
-            bytes.advance(n);
-            return;
+            return pos + n;
         }
     }
 
-    while let Some(bytes8) = bytes.peek_n::<BLOCK_SIZE>() {
+    while pos + BLOCK_SIZE <= len {
+        // SAFETY: `pos + BLOCK_SIZE <= len`.
+        let bytes8 = unsafe { ptr.add(pos).cast::<ByteBlock>().read_unaligned() };
         let inv_mask = match_uri_ascii_inv_mask_8_swar(bytes8);
         if inv_mask == 0 {
-            bytes.advance(BLOCK_SIZE);
+            pos += BLOCK_SIZE;
             continue;
         }
-        bytes.advance(first_byte_pos(inv_mask));
-        return;
+        return pos + first_byte_pos(inv_mask);
     }
 
-    while let Some(b) = bytes.peek()
-        && b.is_ascii()
-        && utils::is_uri_token(b)
-    {
-        bytes.advance(1);
+    while pos < len {
+        // SAFETY: `pos < len`.
+        let b = unsafe { *ptr.add(pos) };
+        if !b.is_ascii() || !utils::is_uri_token(b) {
+            break;
+        }
+        pos += 1;
     }
+    pos
 }
 
 #[inline]
-fn match_uri_ascii_tail(bytes: &mut Bytes, query: &mut Option<usize>) {
-    while let Some(b) = bytes.peek()
-        && b.is_ascii()
-        && utils::is_uri_token(b)
-    {
-        if b == b'?' && query.is_none() {
-            *query = Some(bytes.cursor());
+fn match_uri_ascii_tail(src: &[u8], base_pos: usize, query: &mut Option<usize>) -> usize {
+    let len = src.len();
+    let ptr = src.as_ptr();
+    let mut pos = 0;
+    while pos < len {
+        // SAFETY: `pos < len`.
+        let b = unsafe { *ptr.add(pos) };
+        if !b.is_ascii() || !utils::is_uri_token(b) {
+            break;
         }
-        bytes.advance(1);
+        if b == b'?' && query.is_none() {
+            *query = Some(base_pos + pos);
+        }
+        pos += 1;
     }
+    pos
 }
 
+#[allow(dead_code)]
 #[inline]
 pub fn match_header_value_vectored(bytes: &mut Bytes) {
+    let src = bytes.as_ref();
+    let len = src.len();
+    if len >= BLOCK_SIZE {
+        bytes.advance(match_header_value_swar_long(src));
+        return;
+    }
+    let ptr = src.as_ptr();
+    let mut pos = 0;
+    while pos < len {
+        // SAFETY: `pos < len`.
+        if !utils::is_header_value_token(unsafe { *ptr.add(pos) }) {
+            break;
+        }
+        pos += 1;
+    }
+    bytes.advance(pos);
+}
+
+#[allow(dead_code)]
+#[inline]
+pub fn match_header_name_vectored(bytes: &mut Bytes) {
     loop {
         if let Some(bytes8) = bytes.peek_n::<BLOCK_SIZE>() {
-            let n = match_header_value_char_8_swar(bytes8);
-            // using peek_n to retrieve the bytes ensures that there are at least n more bytes
-            // in `bytes`, so calling `advance(n)` is safe.
+            let n = match_block(utils::is_header_name_token, bytes8);
             bytes.advance(n);
             if n == BLOCK_SIZE {
                 continue;
             }
-        }
-        if let Some(b) = bytes.peek()
-            && utils::is_header_value_token(b)
-        {
-            // using peek to retrieve the byte ensures that there is at least 1 more byte
-            // in bytes, so calling advance is safe.
-            bytes.advance(1);
-            continue;
+            return;
         }
         break;
     }
+    while let Some(b) = bytes.peek()
+        && utils::is_header_name_token(b)
+    {
+        bytes.advance(1);
+    }
 }
 
-#[inline]
-pub fn match_header_name_vectored(bytes: &mut Bytes) {
-    while let Some(block) = bytes.peek_n::<BLOCK_SIZE>() {
-        let n = match_block(utils::is_header_name_token, block);
-        // using peek_n to retrieve the bytes ensures that there are at least n more bytes
-        // in `bytes`, so calling `advance(n)` is safe.
-        bytes.advance(n);
-        if n != BLOCK_SIZE {
-            return;
-        }
-    }
-    // match_tail processes at most the remaining data in `bytes`. advances `bytes` to the
-    // end, but no further.
-    bytes.advance(match_tail(utils::is_header_name_token, bytes.as_ref()));
-}
-
-// Matches "tail", i.e: when we have <BLOCK_SIZE bytes in the buffer, should be uncommon
-#[cold]
-#[inline]
-fn match_tail(f: impl Fn(u8) -> bool, bytes: &[u8]) -> usize {
-    for (i, &b) in bytes.iter().enumerate() {
-        if !f(b) {
-            return i;
-        }
-    }
-    bytes.len()
+/// Out-of-line `< 16`-byte fallback for SIMD header-name matchers so they do
+/// not pull the SWAR block scanner into their prologue.
+#[allow(dead_code)]
+#[inline(never)]
+pub(crate) fn match_header_name_short(src: &[u8]) -> usize {
+    match_header_name_slice(src)
 }
 
 /// Matches up to `N` header name chars. Returns `true` if `N` chars were
@@ -359,15 +453,47 @@ fn match_tail(f: impl Fn(u8) -> bool, bytes: &[u8]) -> usize {
 #[inline(always)]
 pub fn match_header_name_prefix<const N: usize>(bytes: &mut Bytes) -> bool {
     let buf = bytes.as_ref();
-    let len = buf.len().min(N);
-    for (i, &b) in buf[..len].iter().enumerate() {
-        if !utils::is_header_name_token(b) {
-            bytes.advance(i);
+    let len = buf.len();
+    let ptr = buf.as_ptr();
+    let mut pos = 0;
+
+    while pos + BLOCK_SIZE <= N {
+        if pos + BLOCK_SIZE > len {
+            while pos < len {
+                // SAFETY: `pos < len`.
+                if !utils::is_header_name_token(unsafe { *ptr.add(pos) }) {
+                    bytes.advance(pos);
+                    return false;
+                }
+                pos += 1;
+            }
+            bytes.advance(pos);
             return false;
         }
+        // SAFETY: `pos + BLOCK_SIZE <= len`.
+        let block = unsafe { ptr.add(pos).cast::<ByteBlock>().read_unaligned() };
+        let n = match_block(utils::is_header_name_token, block);
+        if n != BLOCK_SIZE {
+            bytes.advance(pos + n);
+            return false;
+        }
+        pos += BLOCK_SIZE;
     }
-    bytes.advance(len);
-    len == N && bytes.peek().is_some_and(|b| b != b':')
+    while pos < N {
+        if pos == len {
+            bytes.advance(pos);
+            return false;
+        }
+        // SAFETY: `pos < len`.
+        if !utils::is_header_name_token(unsafe { *ptr.add(pos) }) {
+            bytes.advance(pos);
+            return false;
+        }
+        pos += 1;
+    }
+    bytes.advance(N);
+    // SAFETY: `N < len` is checked before reading `ptr.add(N)`.
+    len > N && unsafe { *ptr.add(N) != b':' }
 }
 
 // Naive fallback block matcher
@@ -458,30 +584,6 @@ fn match_uri_ascii_inv_mask_8_swar(block: ByteBlock) -> usize {
     (lt | eq_del | x) & M128
 }
 
-// A byte-wise range-check on an entire word/block,
-// ensuring all bytes in the word satisfy `32 <= (x != 127) <= 255`
-#[inline]
-fn match_header_value_char_8_swar(block: ByteBlock) -> usize {
-    // 32 <= (x != 127) <= 255
-    const M: u8 = 0x20;
-    // uniform block full of exclamation mark (!) (33).
-    const BM: usize = uniform_block(M);
-    // uniform block full of 1.
-    const ONE: usize = uniform_block(0x01);
-    // uniform block full of DEL (127).
-    const DEL: usize = uniform_block(0x7f);
-    // uniform block full of 128.
-    const M128: usize = uniform_block(128);
-
-    let x = usize::from_ne_bytes(block); // Really just a transmute
-    let lt = x.wrapping_sub(BM) & !x; // <= m
-
-    let xor_del = x ^ DEL;
-    let eq_del = xor_del.wrapping_sub(ONE) & !xor_del; // == DEL
-
-    offsetnz((lt | eq_del) & M128)
-}
-
 /// Check block to find offset of first non-zero byte
 // NOTE: Curiously `block.trailing_zeros() >> 3` appears to be slower, maybe revisit
 #[inline]
@@ -502,7 +604,10 @@ fn offsetnz(block: usize) -> usize {
 
 #[test]
 fn test_is_header_value_block() {
-    let is_header_value_block = |b| match_header_value_char_8_swar(b) == BLOCK_SIZE;
+    let is_header_value_block = |b: ByteBlock| {
+        // SAFETY: `b` has length `BLOCK_SIZE`.
+        unsafe { header_value_word_mask(b.as_ptr()).1 == 0 }
+    };
 
     // 0..32 => false
     for b in 0..32_u8 {
