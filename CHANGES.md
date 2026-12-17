@@ -1,6 +1,6 @@
 # Changes
 
-## [2.5.0] - 2026-12-17 (Unreleased)
+## [2.5.0] - 2026-12-17
 
 * Remove loop-carried bit-scan dependencies in SSE2, AVX2, and NEON vectored
   scanners, unify NEON matchers on `nibble_mask` and `TOKEN_NIBBLES`, collapse
