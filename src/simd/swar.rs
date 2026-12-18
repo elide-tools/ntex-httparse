@@ -88,21 +88,30 @@ pub(crate) fn match_header_name_slice(src: &[u8]) -> usize {
     pos
 }
 
+/// Returns `true` for the rare valid header-value bytes outside printable ASCII
+/// (`0x20..=0x7E`): HTAB (`0x09`) and obs-text (`0x80..=0xFF`).
+#[inline(always)]
+pub(super) fn is_rare_header_value_byte(b: u8) -> bool {
+    b >= 0x80 || b == b'\t'
+}
+
 /// Returns `(word, mask)` for one `BLOCK_SIZE` word at `ptr`, where `mask` has
-/// bit 7 set in every byte lane that is invalid or HTAB (`0x09`).
+/// bit 7 set in every byte lane outside printable ASCII (`0x20..=0x7E`).
+/// Callers must handle rare valid outliers (`0x09` HTAB and `0x80..=0xFF`
+/// obs-text) on the first matching lane.
 #[inline(always)]
 pub(super) unsafe fn header_value_word_mask(ptr: *const u8) -> (usize, usize) {
     const BM: usize = uniform_block(0x20);
     const ONE: usize = uniform_block(0x01);
-    const DEL: usize = uniform_block(0x7f);
     const M128: usize = uniform_block(0x80);
 
     let raw = ptr.cast::<ByteBlock>().read_unaligned();
     let x = usize::from_le_bytes(raw);
-    let lt = x.wrapping_sub(BM) & !x;
-    let xor_del = x ^ DEL;
-    let eq_del = xor_del.wrapping_sub(ONE) & !xor_del;
-    (x, (lt | eq_del) & M128)
+    // Valid `0x20..=0x7E` lanes never borrow from `x - 0x20`, never carry out
+    // of `x + 0x01`, and keep bit 7 clear in `x`, `x - 0x20`, and `x + 0x01`.
+    // Every `< 0x20`, `0x7F`, or `>= 0x80` lane sets bit 7.
+    let mask = (x.wrapping_sub(BM) | x.wrapping_add(ONE) | x) & M128;
+    (x, mask)
 }
 
 /// Returns the number of leading header-value token bytes in `src` using
@@ -124,8 +133,9 @@ pub(crate) fn match_header_value_slice(src: &[u8]) -> usize {
             }
             let p = first_byte_pos(mask);
             pos += p;
-            // `x < 0x20` also triggers on HTAB (`0x09`), which is valid in header values.
-            if ((x >> (p * 8)) as u8) == b'\t' {
+            let b = (x >> (p * 8)) as u8;
+            // Printable ASCII already passed; valid outliers are HTAB and obs-text.
+            if is_rare_header_value_byte(b) {
                 pos += 1;
                 continue 'outer;
             }
@@ -143,7 +153,7 @@ pub(crate) fn match_header_value_slice(src: &[u8]) -> usize {
 }
 
 /// Out-of-line SWAR scanner for long header values on x86/x86-64.
-/// Keeping the 8-byte loop in its own frame lets LLVM hoist all four 64-bit
+/// Keeping the 8-byte loop in its own frame lets LLVM hoist all three 64-bit
 /// SWAR constants and `src.as_ptr()` into registers instead of reloading them
 /// on every iteration.
 #[allow(dead_code)]
@@ -168,7 +178,7 @@ pub(crate) unsafe fn match_header_value_x86_prefix(
     let mut pos = 0usize;
 
     'long: {
-        let mut tab_pos = 'tab: {
+        let mut outlier_pos = 'outlier: {
             if len >= BLOCK_SIZE {
                 // SAFETY: `BLOCK_SIZE <= len`.
                 let (x, mask) = header_value_word_mask(ptr);
@@ -176,14 +186,14 @@ pub(crate) unsafe fn match_header_value_x86_prefix(
                     // Fast exit for 1-byte values (e.g. `a: b\r\n`) where `\r` is at
                     // byte 0 after the caller already consumed the first value byte.
                     if (mask & 0x80) != 0 {
-                        if x as u8 == b'\t' {
-                            break 'tab 1;
+                        if is_rare_header_value_byte(x as u8) {
+                            break 'outlier 1;
                         }
                         return 0;
                     }
                     let p = first_byte_pos(mask);
-                    if *ptr.add(p) == b'\t' {
-                        break 'tab p + 1;
+                    if is_rare_header_value_byte(*ptr.add(p)) {
+                        break 'outlier p + 1;
                     }
                     return p;
                 }
@@ -193,8 +203,8 @@ pub(crate) unsafe fn match_header_value_x86_prefix(
                     let (_, mask) = header_value_word_mask(ptr.add(pos));
                     if mask != 0 {
                         let p = first_byte_pos(mask);
-                        if *ptr.add(pos + p) == b'\t' {
-                            break 'tab pos + p + 1;
+                        if is_rare_header_value_byte(*ptr.add(pos + p)) {
+                            break 'outlier pos + p + 1;
                         }
                         return pos + p;
                     }
@@ -219,21 +229,21 @@ pub(crate) unsafe fn match_header_value_x86_prefix(
             return pos;
         };
 
-        // Tab in the first two words: finish the inline prefix scalar scan so
-        // short tabbed values avoid an out-of-line SIMD call (`vzeroupper`).
+        // HTAB or obs-text in the first two words: finish the inline prefix
+        // scalar scan so short values avoid an out-of-line SIMD call (`vzeroupper`).
         let can_long = len >= 2 * BLOCK_SIZE + 16;
         let limit = if can_long { 2 * BLOCK_SIZE + 1 } else { len };
-        while tab_pos < limit {
-            // SAFETY: `tab_pos < limit <= len`.
-            if !super::is_header_value_byte(*ptr.add(tab_pos)) {
-                return tab_pos;
+        while outlier_pos < limit {
+            // SAFETY: `outlier_pos < limit <= len`.
+            if !super::is_header_value_byte(*ptr.add(outlier_pos)) {
+                return outlier_pos;
             }
-            tab_pos += 1;
+            outlier_pos += 1;
         }
         if can_long {
             break 'long;
         }
-        return tab_pos;
+        return outlier_pos;
     }
 
     // SAFETY: both `break 'long` paths verify `2 * BLOCK_SIZE + 16 <= len`.
@@ -287,24 +297,37 @@ fn match_uri_swar_long(src: &[u8]) -> usize {
     let len = src.len();
     let ptr = src.as_ptr();
     let mut pos = 0;
-    while pos + BLOCK_SIZE <= len {
-        // SAFETY: `pos + BLOCK_SIZE <= len`.
-        let bytes8 = unsafe { ptr.add(pos).cast::<ByteBlock>().read_unaligned() };
-        let inv_mask = match_uri_inv_mask_8_swar(bytes8);
-        if inv_mask == 0 {
-            pos += BLOCK_SIZE;
-            continue;
+    'outer: loop {
+        while pos + BLOCK_SIZE <= len {
+            // SAFETY: `pos + BLOCK_SIZE <= len`.
+            let bytes8 = unsafe { ptr.add(pos).cast::<ByteBlock>().read_unaligned() };
+            let inv_mask = match_uri_ascii_inv_mask_8_swar(bytes8);
+            if inv_mask == 0 {
+                pos += BLOCK_SIZE;
+                continue;
+            }
+            let p = first_byte_pos(inv_mask);
+            pos += p;
+            // Printable ASCII URI bytes (`0x21..=0x7E`) already passed; `0x80..=0xFF`
+            // are valid in `URI_MAP` and skipped before re-entering the ASCII SWAR loop.
+            if bytes8[p] < 0x80 {
+                return pos;
+            }
+            pos += 1;
+            while pos < len && unsafe { *ptr.add(pos) } >= 0x80 {
+                pos += 1;
+            }
+            continue 'outer;
         }
-        return pos + first_byte_pos(inv_mask);
-    }
-    while pos < len {
-        // SAFETY: `pos < len`.
-        if !utils::is_uri_token(unsafe { *ptr.add(pos) }) {
-            break;
+        while pos < len {
+            // SAFETY: `pos < len`.
+            if !utils::is_uri_token(unsafe { *ptr.add(pos) }) {
+                break;
+            }
+            pos += 1;
         }
-        pos += 1;
+        return pos;
     }
-    pos
 }
 
 /// Like [`match_uri_slice`], but also stops at bytes `0x80..=0xFF`, and
@@ -546,49 +569,28 @@ const fn uniform_block(b: u8) -> usize {
     usize::from_ne_bytes([b; BLOCK_SIZE])
 }
 
-// Byte-wise mask for bytes outside URI (`33 <= (x != 127) <= 255`), bit 7 set
-// per lane. Uses little-endian lane order so subtraction borrows only flow to
-// higher byte indices and never corrupt the first matching lane.
-#[inline]
-fn match_uri_inv_mask_8_swar(block: ByteBlock) -> usize {
-    const BM: usize = uniform_block(0x21);
-    const ONE: usize = uniform_block(0x01);
-    const DEL: usize = uniform_block(0x7f);
-    const M128: usize = uniform_block(128);
-
-    let x = usize::from_le_bytes(block);
-    let lt = x.wrapping_sub(BM) & !x; // <= 0x20
-
-    let xor_del = x ^ DEL;
-    let eq_del = xor_del.wrapping_sub(ONE) & !xor_del; // == DEL
-
-    (lt | eq_del) & M128
-}
-
 // Byte-wise unmasked indicators for ASCII URI bytes (`0x21..=0x7E`): returns
 // `(inv_raw, q_raw)` where bit 7 of each byte lane is set on a match.
-// Uses little-endian lane order so subtraction borrows only flow to higher
-// byte indices and never corrupt the first matching lane.
+// Uses little-endian lane order so subtraction borrows and addition carries
+// only flow to higher byte indices and never corrupt the first matching lane.
 #[inline]
 fn match_uri_ascii_masks_8_swar(block: ByteBlock) -> (usize, usize) {
     const BM: usize = uniform_block(0x21);
     const ONE: usize = uniform_block(0x01);
-    const DEL: usize = uniform_block(0x7f);
     const QM: usize = uniform_block(b'?');
 
     let x = usize::from_le_bytes(block);
-    let lt = x.wrapping_sub(BM) & !x; // <= 0x20
-
-    let xor_del = x ^ DEL;
-    let eq_del = xor_del.wrapping_sub(ONE) & !xor_del; // == DEL
+    // Valid `0x21..=0x7E` lanes have bit 7 clear in `x`, `x - 0x21`, and `x + 1`,
+    // with no borrow/carry into higher lanes; `< 0x21`, `0x7F`, and `>= 0x80`
+    // all set bit 7.
+    let inv_raw = x.wrapping_sub(BM) | x.wrapping_add(ONE) | x;
 
     // Every byte >= 0x80 already has bit 7 set in `inv_raw` (via `| x`), so
     // `q_raw` only needs to be exact on ASCII lanes (`0x00..=0x7F`), where
     // `(x ^ '?') - 1` has bit 7 set iff `x == '?'` (for the first match).
     let q_raw = (x ^ QM).wrapping_sub(ONE);
 
-    // `x` itself marks bytes >= 128
-    (lt | eq_del | x, q_raw)
+    (inv_raw, q_raw)
 }
 
 #[inline(always)]
@@ -601,101 +603,118 @@ pub(super) fn first_byte_pos(mask: usize) -> usize {
 fn match_uri_ascii_inv_mask_8_swar(block: ByteBlock) -> usize {
     const BM: usize = uniform_block(0x21);
     const ONE: usize = uniform_block(0x01);
-    const DEL: usize = uniform_block(0x7f);
     const M128: usize = uniform_block(128);
 
     let x = usize::from_le_bytes(block);
-    let lt = x.wrapping_sub(BM) & !x; // <= 0x20
-
-    let xor_del = x ^ DEL;
-    let eq_del = xor_del.wrapping_sub(ONE) & !xor_del; // == DEL
-
-    (lt | eq_del | x) & M128
+    (x.wrapping_sub(BM) | x.wrapping_add(ONE) | x) & M128
 }
 
 #[test]
 fn test_is_header_value_block() {
-    let is_header_value_block = |b: ByteBlock| {
+    let is_ascii_value_block = |b: ByteBlock| {
         // SAFETY: `b` has length `BLOCK_SIZE`.
         unsafe { header_value_word_mask(b.as_ptr()).1 == 0 }
     };
 
-    // 0..32 => false
-    for b in 0..32_u8 {
-        assert!(!is_header_value_block([b; BLOCK_SIZE]), "b={b}");
-    }
-    // 32..=126 => true
-    for b in 32..=126_u8 {
-        assert!(is_header_value_block([b; BLOCK_SIZE]), "b={b}");
-    }
-    // 127 => false
-    assert!(
-        !is_header_value_block([b'\x7F'; BLOCK_SIZE]),
-        "b={}",
-        b'\x7F'
-    );
-    // 128..=255 => true
-    for b in 128..=255_u8 {
-        assert!(is_header_value_block([b; BLOCK_SIZE]), "b={b}");
-    }
-
-    #[cfg(target_pointer_width = "64")]
-    {
-        // A few sanity checks on non-uniform bytes for safe-measure
-        assert!(!is_header_value_block(*b"foo.com\n"));
-        assert!(!is_header_value_block(*b"o.com\r\nU"));
-    }
-}
-
-/// STATEMENT: The SWAR URI mask accepts exactly `URI_MAP` and reports the
-/// exact index of the first invalid byte without cross-lane borrow corruption.
-///
-/// HOW:
-/// - Check every uniform block `0..=255` matches `utils::is_uri_token`.
-/// - Place every byte `0..=255` at each lane `0..BLOCK_SIZE` in an `'a'`-filled
-///   block and verify the mask is zero iff valid and `first_byte_pos` equals
-///   the lane index otherwise.
-/// - Verify boundary pairs (`! `, `!\0`, `~\x7f`) adjacent in every lane pair
-///   report the invalid lane rather than the preceding valid boundary byte.
-#[test]
-fn test_is_uri_block() {
-    let is_uri_block = |b| match_uri_inv_mask_8_swar(b) == 0;
-
-    // 0..33 => false
-    for b in 0..33_u8 {
-        assert!(!is_uri_block([b; BLOCK_SIZE]), "b={b}");
-    }
-    // 33..=126 => true
-    for b in 33..=126_u8 {
-        assert!(is_uri_block([b; BLOCK_SIZE]), "b={b}");
-    }
-    // 127 => false
-    assert!(!is_uri_block([b'\x7F'; BLOCK_SIZE]), "b={}", b'\x7F');
-    // 128..=255 => true
-    for b in 128..=255_u8 {
-        assert!(is_uri_block([b; BLOCK_SIZE]), "b={b}");
+    // Fast-path ASCII mask accepts exactly 0x20..=0x7E.
+    for b in 0..=255_u8 {
+        let expect_ascii = (0x20..=0x7e).contains(&b);
+        assert_eq!(is_ascii_value_block([b; BLOCK_SIZE]), expect_ascii, "b={b}");
+        // Full slice matcher accepts exact `HEADER_VALUE_MAP` including `\t` and obs-text.
+        let slice = [b; BLOCK_SIZE * 2];
+        let expected = if utils::is_header_value_token(b) {
+            slice.len()
+        } else {
+            0
+        };
+        assert_eq!(match_header_value_slice(&slice), expected, "slice b={b}");
     }
 
     for pos in 0..BLOCK_SIZE {
         for b in 0..=255_u8 {
             let mut block = [b'a'; BLOCK_SIZE];
             block[pos] = b;
-            let mask = match_uri_inv_mask_8_swar(block);
-            if utils::is_uri_token(b) {
-                assert_eq!(mask, 0, "valid b={b} at pos={pos}");
+            // SAFETY: `block` has length `BLOCK_SIZE`.
+            let (_, mask) = unsafe { header_value_word_mask(block.as_ptr()) };
+            if (0x20..=0x7e).contains(&b) {
+                assert_eq!(mask, 0, "valid ascii b={b} at pos={pos}");
             } else {
-                assert_ne!(mask, 0, "invalid b={b} at pos={pos}");
-                assert_eq!(first_byte_pos(mask), pos, "invalid b={b} at pos={pos}");
+                assert_ne!(mask, 0, "outlier/invalid b={b} at pos={pos}");
+                assert_eq!(first_byte_pos(mask), pos, "b={b} at pos={pos}");
             }
         }
     }
 
+    #[cfg(target_pointer_width = "64")]
+    {
+        // A few sanity checks on non-uniform bytes for safe-measure
+        assert!(!is_ascii_value_block(*b"foo.com\n"));
+        assert!(!is_ascii_value_block(*b"o.com\r\nU"));
+    }
+}
+
+/// STATEMENT: The SWAR ASCII URI mask accepts exactly `0x21..=0x7E` without
+/// cross-lane borrow/carry corruption, and `match_uri_swar_long` accepts
+/// exactly `URI_MAP` (including `0x80..=0xFF`).
+///
+/// HOW:
+/// - Check every uniform block `0..=255` against `0x21..=0x7E` for the ASCII
+///   mask and against `utils::is_uri_token` for `match_uri_swar_long`.
+/// - Place every byte `0..=255` at each lane `0..BLOCK_SIZE` in an `'a'`-filled
+///   block and verify the mask is zero iff `0x21..=0x7E` and `first_byte_pos`
+///   equals the lane index otherwise.
+/// - Verify boundary pairs (`! `, `!\0`, `~\x7f`, `~\x80`) adjacent in every
+///   lane pair report the non-ASCII/invalid lane rather than the preceding valid
+///   boundary byte.
+#[test]
+fn test_is_uri_block() {
+    let is_ascii_uri_block = |b| match_uri_ascii_inv_mask_8_swar(b) == 0;
+
+    for b in 0..=255_u8 {
+        assert_eq!(
+            is_ascii_uri_block([b; BLOCK_SIZE]),
+            (0x21..=0x7e).contains(&b),
+            "b={b}"
+        );
+        let slice = [b; BLOCK_SIZE * 2];
+        let expected = if utils::is_uri_token(b) {
+            slice.len()
+        } else {
+            0
+        };
+        assert_eq!(match_uri_swar_long(&slice), expected, "slice b={b}");
+    }
+
+    for pos in 0..BLOCK_SIZE {
+        for b in 0..=255_u8 {
+            let mut block = [b'a'; BLOCK_SIZE];
+            block[pos] = b;
+            let mask = match_uri_ascii_inv_mask_8_swar(block);
+            if (0x21..=0x7e).contains(&b) {
+                assert_eq!(mask, 0, "valid ascii b={b} at pos={pos}");
+            } else {
+                assert_ne!(mask, 0, "outlier/invalid b={b} at pos={pos}");
+                assert_eq!(first_byte_pos(mask), pos, "b={b} at pos={pos}");
+            }
+            let expected = if utils::is_uri_token(b) {
+                BLOCK_SIZE
+            } else {
+                pos
+            };
+            assert_eq!(
+                match_uri_swar_long(&block),
+                expected,
+                "swar_long b={b} at pos={pos}"
+            );
+        }
+    }
+
     for pos in 0..BLOCK_SIZE - 1 {
-        for (valid, invalid) in [(b'!', b' '), (b'!', 0x00), (b'~', 0x7f)] {
+        for (valid, invalid) in [(b'!', b' '), (b'!', 0x00), (b'~', 0x7f), (b'~', 0x80)] {
             let mut block = [b'a'; BLOCK_SIZE];
             block[pos] = valid;
             block[pos + 1] = invalid;
-            let mask = match_uri_inv_mask_8_swar(block);
+            let mask = match_uri_ascii_inv_mask_8_swar(block);
             assert_eq!(
                 first_byte_pos(mask),
                 pos + 1,
@@ -726,60 +745,64 @@ fn test_first_byte_pos() {
 }
 
 /// STATEMENT: `match_header_value_x86_prefix` finishes short values containing
-/// `\t` in the first two words inline without invoking the out-of-line `long`
-/// scanner, and hands off at `2 * BLOCK_SIZE` only when the value extends past
-/// byte `2 * BLOCK_SIZE` with at least 16 bytes remaining.
+/// `\t` or `obs-text` (`0x80..=0xFF`) in the first two words inline without
+/// invoking the out-of-line `long` scanner, and hands off at `2 * BLOCK_SIZE`
+/// only when the value extends past byte `2 * BLOCK_SIZE` with at least 16
+/// bytes remaining.
 ///
 /// HOW:
-/// - Place `\t` at every index `0..2 * BLOCK_SIZE` inside a 64-byte buffer
-///   terminated by `\r` at every stop offset `tab + 1..=2 * BLOCK_SIZE`, and
-///   assert `match_header_value_x86_prefix` returns the exact stop offset
-///   without calling a panicking `long` callback.
-/// - Verify short-buffer tails (`len < 2 * BLOCK_SIZE + 16`) with leading `\t`
-///   never call `long`, and longer values (`stop > 2 * BLOCK_SIZE`,
+/// - Place `\t`, `0x80`, and `0xFF` at every index `0..2 * BLOCK_SIZE` inside
+///   a 64-byte buffer terminated by `\r` at every stop offset
+///   `outlier + 1..=2 * BLOCK_SIZE`, and assert `match_header_value_x86_prefix`
+///   returns the exact stop offset without calling a panicking `long` callback.
+/// - Verify short-buffer tails (`len < 2 * BLOCK_SIZE + 16`) with leading
+///   outliers never call `long`, and longer values (`stop > 2 * BLOCK_SIZE`,
 ///   `len >= 2 * BLOCK_SIZE + 16`) invoke `long` at `2 * BLOCK_SIZE`.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[test]
 fn test_x86_prefix_short_tab_avoids_long() {
     unsafe fn panic_long(_: &[u8]) -> usize {
-        panic!("unexpected out-of-line long scanner call for short tabbed value");
+        panic!("unexpected out-of-line long scanner call for short outlier value");
     }
 
-    // Short tabbed values inside a large buffer (len = 64 >= 2*BLOCK_SIZE + 16).
-    for tab_pos in 0..2 * BLOCK_SIZE {
-        for stop in (tab_pos + 1)..=2 * BLOCK_SIZE {
-            let mut buf = [b'a'; 64];
-            buf[tab_pos] = b'\t';
-            if tab_pos + 2 < stop {
-                buf[tab_pos + 2] = b'\t';
+    for outlier in [b'\t', 0x80, 0xc3, 0xff] {
+        // Short outlier values inside a large buffer (len = 64 >= 2*BLOCK_SIZE + 16).
+        for pos in 0..2 * BLOCK_SIZE {
+            for stop in (pos + 1)..=2 * BLOCK_SIZE {
+                let mut buf = [b'a'; 64];
+                buf[pos] = outlier;
+                if pos + 2 < stop {
+                    buf[pos + 2] = outlier;
+                }
+                buf[stop] = b'\r';
+                // SAFETY: `panic_long` is a valid function pointer and `buf` is a slice.
+                let n = unsafe { match_header_value_x86_prefix(&buf, panic_long) };
+                assert_eq!(n, stop, "outlier={outlier:#x}, pos={pos}, stop={stop}");
             }
-            buf[stop] = b'\r';
-            // SAFETY: `panic_long` is a valid function pointer and `buf` is a slice.
-            let n = unsafe { match_header_value_x86_prefix(&buf, panic_long) };
-            assert_eq!(n, stop, "tab_pos={tab_pos}, stop={stop}");
         }
-    }
 
-    // Buffers shorter than `2 * BLOCK_SIZE + 16` never invoke `long` even if all valid.
-    for len in 1..(2 * BLOCK_SIZE + 16) {
-        for tab_pos in 0..len.min(2 * BLOCK_SIZE) {
-            let mut buf = [b'a'; 2 * BLOCK_SIZE + 16];
-            buf[tab_pos] = b'\t';
-            // SAFETY: `panic_long` is a valid function pointer and `&buf[..len]` is a slice.
-            let n = unsafe { match_header_value_x86_prefix(&buf[..len], panic_long) };
-            assert_eq!(n, len, "len={len}, tab_pos={tab_pos}");
+        // Buffers shorter than `2 * BLOCK_SIZE + 16` never invoke `long` even if all valid.
+        for len in 1..(2 * BLOCK_SIZE + 16) {
+            for pos in 0..len.min(2 * BLOCK_SIZE) {
+                let mut buf = [b'a'; 2 * BLOCK_SIZE + 16];
+                buf[pos] = outlier;
+                // SAFETY: `panic_long` is a valid function pointer and `&buf[..len]` is a slice.
+                let n = unsafe { match_header_value_x86_prefix(&buf[..len], panic_long) };
+                assert_eq!(n, len, "outlier={outlier:#x}, len={len}, pos={pos}");
+            }
         }
-    }
 
-    // Values extending past `2 * BLOCK_SIZE` with `>= 16` bytes left hand off to `long`.
-    for tab_pos in 0..2 * BLOCK_SIZE {
-        for stop in (2 * BLOCK_SIZE + 1)..=48 {
-            let mut buf = [b'a'; 64];
-            buf[tab_pos] = b'\t';
-            buf[stop] = b'\r';
-            // SAFETY: `match_header_value_swar_long` never returns more than `src.len()`.
-            let n = unsafe { match_header_value_x86_prefix(&buf, match_header_value_swar_long) };
-            assert_eq!(n, stop, "long tab_pos={tab_pos}, stop={stop}");
+        // Values extending past `2 * BLOCK_SIZE` with `>= 16` bytes left hand off to `long`.
+        for pos in 0..2 * BLOCK_SIZE {
+            for stop in (2 * BLOCK_SIZE + 1)..=48 {
+                let mut buf = [b'a'; 64];
+                buf[pos] = outlier;
+                buf[stop] = b'\r';
+                // SAFETY: `match_header_value_swar_long` never returns more than `src.len()`.
+                let n =
+                    unsafe { match_header_value_x86_prefix(&buf, match_header_value_swar_long) };
+                assert_eq!(n, stop, "long outlier={outlier:#x}, pos={pos}, stop={stop}");
+            }
         }
     }
 }

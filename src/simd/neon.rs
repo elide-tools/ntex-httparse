@@ -8,18 +8,15 @@ use crate::{Error, State};
 
 pub(crate) struct NeonHeaderMatcher {
     low: uint8x16_t,
-    tab: uint8x16_t,
-    del: uint8x16_t,
+    span: uint8x16_t,
 }
 
 impl NeonHeaderMatcher {
     #[inline(always)]
-    unsafe fn invalid_value_mask(&self, input: uint8x16_t) -> uint8x16_t {
-        // Invalid header value bytes: (b < 0x20 && b != 0x09) || b == 0x7F.
-        let low = vcltq_u8(input, self.low);
-        let tab = vceqq_u8(input, self.tab);
-        let del = vceqq_u8(input, self.del);
-        vorrq_u8(vbicq_u8(low, tab), del)
+    unsafe fn non_ascii_value_mask(&self, input: uint8x16_t) -> uint8x16_t {
+        // Map printable ASCII `0x20..=0x7E` to `0x00..=0x5E`; every byte
+        // outside (`< 0x20`, `0x7F`, `0x80..=0xFF`) wraps to `>= 0x5F`.
+        vcgeq_u8(vsubq_u8(input, self.low), self.span)
     }
 }
 
@@ -30,8 +27,7 @@ unsafe impl HeaderMatcher for NeonHeaderMatcher {
     unsafe fn new() -> Self {
         Self {
             low: vdupq_n_u8(0x20),
-            tab: vdupq_n_u8(0x09),
-            del: vdupq_n_u8(0x7F),
+            span: vdupq_n_u8(0x5F),
         }
     }
 
@@ -63,14 +59,20 @@ unsafe impl HeaderMatcher for NeonHeaderMatcher {
 
         let mut pos = SWAR_PREFIX;
         while pos + 32 <= len {
-            let inv0 = self.invalid_value_mask(vld1q_u8(ptr.add(pos)));
-            let inv1 = self.invalid_value_mask(vld1q_u8(ptr.add(pos + 16)));
+            let inv0 = self.non_ascii_value_mask(vld1q_u8(ptr.add(pos)));
+            let inv1 = self.non_ascii_value_mask(vld1q_u8(ptr.add(pos + 16)));
             if nibble_mask(vorrq_u8(inv0, inv1)) != 0 {
                 let m0 = nibble_mask(inv0);
-                if m0 != 0 {
-                    return pos + first_nibble_pos(m0);
+                let stop = if m0 != 0 {
+                    pos + first_nibble_pos(m0)
+                } else {
+                    pos + 16 + first_nibble_pos(nibble_mask(inv1))
+                };
+                if super::swar::is_rare_header_value_byte(*ptr.add(stop)) {
+                    pos = stop + 1;
+                    break;
                 }
-                return pos + 16 + first_nibble_pos(nibble_mask(inv1));
+                return stop;
             }
             pos += 32;
         }
@@ -144,19 +146,21 @@ pub fn match_header_value_vectored(bytes: &mut Bytes) {
         // SAFETY: module is compiled only on aarch64 with neon; loop runs while `pos <= len - 16`.
         unsafe {
             let low = vdupq_n_u8(0x20);
-            let tab = vdupq_n_u8(0x09);
-            let del = vdupq_n_u8(0x7F);
+            let span = vdupq_n_u8(0x5F);
             loop {
                 let input = vld1q_u8(ptr.add(pos));
-                // Invalid header value bytes: (b < 0x20 && b != 0x09) || b == 0x7F.
-                let invalid = vorrq_u8(
-                    vbicq_u8(vcltq_u8(input, low), vceqq_u8(input, tab)),
-                    vceqq_u8(input, del),
-                );
+                // Printable ASCII `0x20..=0x7E` maps to `0x00..=0x5E`; outliers
+                // (`< 0x20`, `0x7F`, `0x80..=0xFF`) wrap to `>= 0x5F`.
+                let invalid = vcgeq_u8(vsubq_u8(input, low), span);
                 let inv = nibble_mask(invalid);
                 if inv != 0 {
-                    bytes.advance(pos + first_nibble_pos(inv));
-                    return;
+                    let stop = pos + first_nibble_pos(inv);
+                    if !super::swar::is_rare_header_value_byte(*ptr.add(stop)) {
+                        bytes.advance(stop);
+                        return;
+                    }
+                    pos = stop + 1;
+                    break;
                 }
                 pos += 16;
                 if pos > end {
@@ -408,5 +412,70 @@ unsafe fn byte_is_allowed(byte: u8, f: unsafe fn(bytes: &mut Bytes<'_, '_>)) -> 
         16 => true,
         10 => false,
         x => panic!("unexpected pos: {x}"),
+    }
+}
+
+/// STATEMENT: `NeonHeaderMatcher::match_value`, `match_header_value_vectored`,
+/// and `match_uri_vectored` match `HEADER_VALUE_MAP` / `URI_MAP` when rare
+/// valid outliers (`\t` and `0x80..=0xFF` obs-text) appear before a later
+/// invalid terminator across 16-byte and 32-byte NEON boundaries.
+///
+/// HOW:
+/// - Place `\t`, `0x80`, `0xC3`, and `0xFF` at prefix/32B/tail offsets before
+///   `\r` or `0x7F` across lengths `2..=140` for `NeonHeaderMatcher::match_value`
+///   and `match_header_value_vectored`, and place `0x80`/`0xFF` before `' '`
+///   and `0x7F` for `match_uri_vectored`, asserting exact stop offsets.
+#[test]
+fn neon_outlier_runs_match_tables() {
+    #[allow(clippy::undocumented_unsafe_blocks)]
+    unsafe {
+        let matcher = NeonHeaderMatcher::new();
+        for outlier in [b'\t', 0x80, 0xc3, 0xff] {
+            for len in 2..=140 {
+                let mut buf = vec![b'v'; len];
+                buf[0] = outlier;
+                if len > 40 {
+                    buf[35] = outlier;
+                }
+                if len > 80 {
+                    buf[70] = outlier;
+                }
+                buf[len - 1] = b'\r';
+                assert_eq!(
+                    matcher.match_value(&buf),
+                    len - 1,
+                    "NeonHeaderMatcher outlier={outlier:#x} len={len}"
+                );
+
+                let mut st = State::default();
+                let mut bytes = Bytes::new(&buf, &mut st);
+                match_header_value_vectored(&mut bytes);
+                assert_eq!(
+                    bytes.cursor(),
+                    len - 1,
+                    "match_header_value_vectored outlier={outlier:#x} len={len}"
+                );
+            }
+        }
+        for outlier in [0x80u8, 0xc3, 0xff] {
+            for stop in [b' ', 0x7f] {
+                for len in 2..=96 {
+                    let mut buf = vec![b'a'; len];
+                    buf[0] = outlier;
+                    if len > 20 {
+                        buf[18] = outlier;
+                    }
+                    buf[len - 1] = stop;
+                    let mut st = State::default();
+                    let mut bytes = Bytes::new(&buf, &mut st);
+                    match_uri_vectored(&mut bytes);
+                    assert_eq!(
+                        bytes.cursor(),
+                        len - 1,
+                        "match_uri_vectored outlier={outlier:#x} stop={stop:#x} len={len}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -10,29 +10,69 @@ use crate::headers::{Header, HeaderMatcher, ParsedHeaders, parse_headers_with_ma
 use crate::iter::Bytes;
 use crate::{Error, State};
 
-/// Out-of-line 16-byte SSE2 header-value scanner for values past the inline
-/// SWAR prefix. Keeps `pos += 16` independent of `tzcnt` on the loop edge and
-/// covers any `< 16` byte tail with a single overlapping 16-byte load.
+/// Out-of-line exact SSE2 header-value scanner invoked when the printable-ASCII
+/// fast path encounters a rare valid outlier (`\t` or `0x80..=0xFF` obs-text).
 #[allow(dead_code)]
+#[cold]
 #[inline(never)]
 #[target_feature(enable = "sse2")]
-pub(crate) unsafe fn match_header_value_long(src: &[u8]) -> usize {
+unsafe fn match_header_value_outlier(src: &[u8]) -> usize {
     let len = src.len();
+    let ptr = src.as_ptr();
     if len >= 16 {
-        let ptr = src.as_ptr();
         let end = len - 16;
-        let low = _mm_set1_epi8(0x20);
+        let low_m1 = _mm_set1_epi8(0x1f);
         let tab = _mm_set1_epi8(0x09);
         let del = _mm_set1_epi8(0x7f);
 
         let mut pos = 0usize;
         loop {
-            let dat = _mm_loadu_si128(ptr.add(pos) as *const _);
+            let dat = _mm_loadu_si128(ptr.add(pos).cast());
+            let lt_low = _mm_cmpeq_epi8(_mm_min_epu8(dat, low_m1), dat);
+            let td = _mm_or_si128(_mm_cmpeq_epi8(dat, tab), _mm_cmpeq_epi8(dat, del));
+            let mask = _mm_movemask_epi8(_mm_xor_si128(lt_low, td)) as u32;
+            if mask != 0 {
+                return pos + mask.trailing_zeros() as usize;
+            }
+            pos += 16;
+            if pos > end {
+                break;
+            }
+        }
+        if pos < len {
+            let dat = _mm_loadu_si128(ptr.add(end).cast());
+            let lt_low = _mm_cmpeq_epi8(_mm_min_epu8(dat, low_m1), dat);
+            let td = _mm_or_si128(_mm_cmpeq_epi8(dat, tab), _mm_cmpeq_epi8(dat, del));
+            let mask = _mm_movemask_epi8(_mm_xor_si128(lt_low, td)) as u32;
+            if mask != 0 {
+                return end + mask.trailing_zeros() as usize;
+            }
+        }
+        return len;
+    }
+    super::swar::match_header_value_swar_long(src)
+}
+
+/// Out-of-line exact SSE2 URI scanner invoked when the printable-ASCII fast
+/// path encounters a valid non-ASCII byte (`0x80..=0xFF`).
+#[allow(dead_code)]
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "sse2")]
+unsafe fn match_uri_outlier(src: &[u8]) -> usize {
+    let len = src.len();
+    let ptr = src.as_ptr();
+    if len >= 16 {
+        let end = len - 16;
+        let del = _mm_set1_epi8(0x7f);
+        let low = _mm_set1_epi8(0x21);
+
+        let mut pos = 0usize;
+        loop {
+            let dat = _mm_loadu_si128(ptr.add(pos).cast());
             let ge_low = _mm_cmpeq_epi8(_mm_max_epu8(dat, low), dat);
-            let is_tab = _mm_cmpeq_epi8(dat, tab);
             let is_del = _mm_cmpeq_epi8(dat, del);
-            let bit = _mm_andnot_si128(is_del, _mm_or_si128(ge_low, is_tab));
-            let mask = _mm_movemask_epi8(bit) as u16;
+            let mask = _mm_movemask_epi8(_mm_andnot_si128(is_del, ge_low)) as u16;
             if mask != u16::MAX {
                 return pos + mask.trailing_ones() as usize;
             }
@@ -42,40 +82,101 @@ pub(crate) unsafe fn match_header_value_long(src: &[u8]) -> usize {
             }
         }
         if pos < len {
-            if !super::is_header_value_byte(*ptr.add(pos)) {
-                return pos;
-            }
-            let dat = _mm_loadu_si128(ptr.add(end) as *const _);
+            let dat = _mm_loadu_si128(ptr.add(end).cast());
             let ge_low = _mm_cmpeq_epi8(_mm_max_epu8(dat, low), dat);
-            let is_tab = _mm_cmpeq_epi8(dat, tab);
             let is_del = _mm_cmpeq_epi8(dat, del);
-            let bit = _mm_andnot_si128(is_del, _mm_or_si128(ge_low, is_tab));
-            let mask = _mm_movemask_epi8(bit) as u16;
+            let mask = _mm_movemask_epi8(_mm_andnot_si128(is_del, ge_low)) as u16;
             if mask != u16::MAX {
                 return end + mask.trailing_ones() as usize;
             }
         }
         return len;
     }
-    super::swar::match_header_value_swar_long(src)
+    super::swar::match_uri_slice(src)
+}
+
+/// Out-of-line 16-byte/32-byte SSE2 header-value scanner for values past the
+/// inline SWAR prefix. Scans printable ASCII (`0x20..=0x7E`) in 2 vector ops
+/// (`paddb` + `pcmpgtb`) and hands rare HTAB / obs-text outliers to
+/// [`match_header_value_outlier`].
+#[allow(dead_code)]
+#[inline(never)]
+#[target_feature(enable = "sse2")]
+pub(crate) unsafe fn match_header_value_long(src: &[u8]) -> usize {
+    let len = src.len();
+    let ptr = src.as_ptr();
+    if len < 16 {
+        return super::swar::match_header_value_swar_long(src);
+    }
+    let bias = _mm_set1_epi8(0x60);
+    let limit = _mm_set1_epi8(-34);
+    let outlier = 'outlier: {
+        let mut pos = 0usize;
+        while pos + 32 <= len {
+            let dat0 = _mm_loadu_si128(ptr.add(pos).cast());
+            let dat1 = _mm_loadu_si128(ptr.add(pos + 16).cast());
+            let inv0 = _mm_cmpgt_epi8(_mm_add_epi8(dat0, bias), limit);
+            let inv1 = _mm_cmpgt_epi8(_mm_add_epi8(dat1, bias), limit);
+            if _mm_movemask_epi8(_mm_or_si128(inv0, inv1)) != 0 {
+                let m0 = _mm_movemask_epi8(inv0) as u32;
+                let stop = if m0 != 0 {
+                    pos + m0.trailing_zeros() as usize
+                } else {
+                    let m1 = _mm_movemask_epi8(inv1) as u32;
+                    pos + 16 + m1.trailing_zeros() as usize
+                };
+                if !super::swar::is_rare_header_value_byte(*ptr.add(stop)) {
+                    return stop;
+                }
+                break 'outlier stop;
+            }
+            pos += 32;
+        }
+        if pos + 16 <= len {
+            let dat = _mm_loadu_si128(ptr.add(pos).cast());
+            let mask = _mm_movemask_epi8(_mm_cmpgt_epi8(_mm_add_epi8(dat, bias), limit)) as u32;
+            if mask != 0 {
+                let stop = pos + mask.trailing_zeros() as usize;
+                if !super::swar::is_rare_header_value_byte(*ptr.add(stop)) {
+                    return stop;
+                }
+                break 'outlier stop;
+            }
+            pos += 16;
+        }
+        if pos < len {
+            if !super::is_header_value_byte(*ptr.add(pos)) {
+                return pos;
+            }
+            let end = len - 16;
+            let dat = _mm_loadu_si128(ptr.add(end).cast());
+            let mask = _mm_movemask_epi8(_mm_cmpgt_epi8(_mm_add_epi8(dat, bias), limit)) as u32;
+            if mask != 0 {
+                let stop = end + mask.trailing_zeros() as usize;
+                if !super::swar::is_rare_header_value_byte(*ptr.add(stop)) {
+                    return stop;
+                }
+                break 'outlier stop;
+            }
+        }
+        return len;
+    };
+    outlier + match_header_value_outlier(src.get_unchecked(outlier..))
 }
 
 #[allow(dead_code)]
 pub(crate) struct Sse2HeaderMatcher {
-    low_m1: __m128i,
-    tab: __m128i,
-    del: __m128i,
+    bias: __m128i,
+    limit: __m128i,
 }
 
 impl Sse2HeaderMatcher {
     #[inline(always)]
-    unsafe fn invalid_mask_16(&self, ptr: *const u8) -> u32 {
-        let dat = _mm_loadu_si128(ptr as *const _);
-        let lt_low = _mm_cmpeq_epi8(_mm_min_epu8(dat, self.low_m1), dat);
-        let is_tab = _mm_cmpeq_epi8(dat, self.tab);
-        let is_del = _mm_cmpeq_epi8(dat, self.del);
-        let bad = _mm_xor_si128(lt_low, _mm_or_si128(is_tab, is_del));
-        _mm_movemask_epi8(bad) as u32
+    unsafe fn non_ascii_mask_16(&self, ptr: *const u8) -> u32 {
+        let dat = _mm_loadu_si128(ptr.cast());
+        // Shift printable ASCII `0x20..=0x7E` to signed `-128..=-34`; every
+        // byte outside (`< 0x20`, `0x7F`, `0x80..=0xFF`) maps to `> -34`.
+        _mm_movemask_epi8(_mm_cmpgt_epi8(_mm_add_epi8(dat, self.bias), self.limit)) as u32
     }
 
     #[inline(always)]
@@ -83,33 +184,48 @@ impl Sse2HeaderMatcher {
         let len = src.len();
         let ptr = src.as_ptr();
         if len >= 16 {
-            let mask = self.invalid_mask_16(ptr);
-            if mask != 0 {
-                return mask.trailing_zeros() as usize;
-            }
-            let end = len - 16;
-            let mut pos = 16usize;
-            while pos <= end {
-                let mask = self.invalid_mask_16(ptr.add(pos));
+            let outlier = 'outlier: {
+                let mask = self.non_ascii_mask_16(ptr);
                 if mask != 0 {
-                    return pos + mask.trailing_zeros() as usize;
+                    let stop = mask.trailing_zeros() as usize;
+                    if !super::swar::is_rare_header_value_byte(*ptr.add(stop)) {
+                        return stop;
+                    }
+                    break 'outlier stop;
                 }
-                pos += 16;
-            }
-            if pos < len {
-                let mask = self.invalid_mask_16(ptr.add(end));
-                if mask != 0 {
-                    return end + mask.trailing_zeros() as usize;
+                let end = len - 16;
+                let mut pos = 16usize;
+                while pos <= end {
+                    let mask = self.non_ascii_mask_16(ptr.add(pos));
+                    if mask != 0 {
+                        let stop = pos + mask.trailing_zeros() as usize;
+                        if !super::swar::is_rare_header_value_byte(*ptr.add(stop)) {
+                            return stop;
+                        }
+                        break 'outlier stop;
+                    }
+                    pos += 16;
                 }
-            }
-            return len;
+                if pos < len {
+                    let mask = self.non_ascii_mask_16(ptr.add(end));
+                    if mask != 0 {
+                        let stop = end + mask.trailing_zeros() as usize;
+                        if !super::swar::is_rare_header_value_byte(*ptr.add(stop)) {
+                            return stop;
+                        }
+                        break 'outlier stop;
+                    }
+                }
+                return len;
+            };
+            return outlier + match_header_value_outlier(src.get_unchecked(outlier..));
         }
         let mut pos = 0usize;
         if len >= super::swar::BLOCK_SIZE {
             let (x, mask) = super::swar::header_value_word_mask(ptr);
             if mask != 0 {
                 let p = super::swar::first_byte_pos(mask);
-                if ((x >> (p * 8)) as u8) != b'\t' {
+                if !super::swar::is_rare_header_value_byte((x >> (p * 8)) as u8) {
                     return p;
                 }
                 pos = p + 1;
@@ -132,9 +248,8 @@ unsafe impl HeaderMatcher for Sse2HeaderMatcher {
     #[inline(always)]
     unsafe fn new() -> Self {
         Self {
-            low_m1: _mm_set1_epi8(0x1f),
-            tab: _mm_set1_epi8(0x09),
-            del: _mm_set1_epi8(0x7f),
+            bias: _mm_set1_epi8(0x60),
+            limit: _mm_set1_epi8(-34),
         }
     }
 
@@ -218,45 +333,64 @@ pub(crate) unsafe fn match_header_name_long(src: &[u8]) -> usize {
 #[target_feature(enable = "sse2")]
 pub(crate) unsafe fn match_uri_long(src: &[u8]) -> usize {
     let len = src.len();
-    if len >= 16 {
-        let ptr = src.as_ptr();
-        let end = len - 16;
-        let mut pos = 0;
-        // %x21-%x7e %x80-%xff
-        let del = _mm_set1_epi8(0x7f);
-        let low = _mm_set1_epi8(0x21);
-
-        loop {
-            let dat = _mm_loadu_si128(ptr.add(pos) as *const _);
-            // unsigned comparison dat >= low
-            let ge_low = _mm_cmpeq_epi8(_mm_max_epu8(dat, low), dat);
-            let is_del = _mm_cmpeq_epi8(dat, del);
-            let bit = _mm_andnot_si128(is_del, ge_low);
-            let mask = _mm_movemask_epi8(bit) as u16;
-            if mask != u16::MAX {
-                return pos + mask.trailing_ones() as usize;
+    let ptr = src.as_ptr();
+    if len < 16 {
+        return super::swar::match_uri_slice(src);
+    }
+    let shift = _mm_set1_epi8(0x5f);
+    let limit = _mm_set1_epi8(-35);
+    let outlier = 'outlier: {
+        let mut pos = 0usize;
+        while pos + 32 <= len {
+            let dat0 = _mm_loadu_si128(ptr.add(pos).cast());
+            let dat1 = _mm_loadu_si128(ptr.add(pos + 16).cast());
+            let inv0 = _mm_cmpgt_epi8(_mm_add_epi8(dat0, shift), limit);
+            let inv1 = _mm_cmpgt_epi8(_mm_add_epi8(dat1, shift), limit);
+            if _mm_movemask_epi8(_mm_or_si128(inv0, inv1)) != 0 {
+                let m0 = _mm_movemask_epi8(inv0) as u32;
+                let stop = if m0 != 0 {
+                    pos + m0.trailing_zeros() as usize
+                } else {
+                    let m1 = _mm_movemask_epi8(inv1) as u32;
+                    pos + 16 + m1.trailing_zeros() as usize
+                };
+                if *ptr.add(stop) < 0x80 {
+                    return stop;
+                }
+                break 'outlier stop;
+            }
+            pos += 32;
+        }
+        if pos + 16 <= len {
+            let dat = _mm_loadu_si128(ptr.add(pos).cast());
+            let mask = _mm_movemask_epi8(_mm_cmpgt_epi8(_mm_add_epi8(dat, shift), limit)) as u32;
+            if mask != 0 {
+                let stop = pos + mask.trailing_zeros() as usize;
+                if *ptr.add(stop) < 0x80 {
+                    return stop;
+                }
+                break 'outlier stop;
             }
             pos += 16;
-            if pos > end {
-                break;
-            }
         }
         if pos < len {
             if !super::is_uri_byte(*ptr.add(pos)) {
                 return pos;
             }
-            let dat = _mm_loadu_si128(ptr.add(end) as *const _);
-            let ge_low = _mm_cmpeq_epi8(_mm_max_epu8(dat, low), dat);
-            let is_del = _mm_cmpeq_epi8(dat, del);
-            let bit = _mm_andnot_si128(is_del, ge_low);
-            let mask = _mm_movemask_epi8(bit) as u16;
-            if mask != u16::MAX {
-                return end + mask.trailing_ones() as usize;
+            let end = len - 16;
+            let dat = _mm_loadu_si128(ptr.add(end).cast());
+            let mask = _mm_movemask_epi8(_mm_cmpgt_epi8(_mm_add_epi8(dat, shift), limit)) as u32;
+            if mask != 0 {
+                let stop = end + mask.trailing_zeros() as usize;
+                if *ptr.add(stop) < 0x80 {
+                    return stop;
+                }
+                break 'outlier stop;
             }
         }
         return len;
-    }
-    super::swar::match_uri_slice(src)
+    };
+    outlier + match_uri_outlier(src.get_unchecked(outlier..))
 }
 
 /// Like [`match_uri_long`], but also stops at bytes `0x80..=0xFF`, and
@@ -589,11 +723,20 @@ fn sse2_matcher_and_parse_headers_block_boundaries() {
                 }
             }
         }
-        for len in 2..=36 {
-            let mut buf = vec![b'v'; len];
-            buf[0] = b'\t';
-            buf[len - 1] = b'\r';
-            assert_eq!(check_value(&buf), len - 1, "sse2 htab-prefix len={len}");
+        for outlier in [b'\t', 0x80, 0xc3, 0xff] {
+            for len in 2..=70 {
+                let mut buf = vec![b'v'; len];
+                buf[0] = outlier;
+                if len > 20 {
+                    buf[17] = outlier;
+                }
+                buf[len - 1] = b'\r';
+                assert_eq!(
+                    check_value(&buf),
+                    len - 1,
+                    "sse2 outlier={outlier:#x} len={len}"
+                );
+            }
         }
     }
 
